@@ -1,0 +1,16 @@
+/.build/
+/.swiftpm/
+/build/
+/Data/
+/Vendor/
+*.app/
+*.dylib
+*.bin
+*.userdb/
+*.log
+*.local.*
+*.custom.yaml
+/personal-ranking.json
+/gbrian-names.json
+/.env*
+.DS_Store

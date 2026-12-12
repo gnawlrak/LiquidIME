@@ -1,0 +1,443 @@
+import CRime
+import Foundation
+
+public struct RimeCandidate: Equatable, Sendable {
+    public let text: String
+    public let comment: String?
+
+    public init(text: String, comment: String?) {
+        self.text = text
+        self.comment = comment
+    }
+}
+
+public struct RimeSnapshot: Equatable, Sendable {
+    public let preedit: String
+    public let cursorPosition: Int
+    public let selectionStart: Int
+    public let selectionEnd: Int
+    public let candidates: [RimeCandidate]
+    public let highlighted: Int
+    public let page: Int
+    public let isLastPage: Bool
+    public let commitPreview: String?
+    public let isAsciiMode: Bool
+    public let isComposing: Bool
+
+    public init(
+        preedit: String,
+        cursorPosition: Int,
+        selectionStart: Int = 0,
+        selectionEnd: Int = 0,
+        candidates: [RimeCandidate],
+        highlighted: Int,
+        page: Int,
+        isLastPage: Bool,
+        commitPreview: String?,
+        isAsciiMode: Bool,
+        isComposing: Bool
+    ) {
+        self.preedit = preedit
+        self.cursorPosition = cursorPosition
+        self.selectionStart = selectionStart
+        self.selectionEnd = selectionEnd
+        self.candidates = candidates
+        self.highlighted = highlighted
+        self.page = page
+        self.isLastPage = isLastPage
+        self.commitPreview = commitPreview
+        self.isAsciiMode = isAsciiMode
+        self.isComposing = isComposing
+    }
+}
+
+public struct RimeStep: Sendable {
+    public let commit: String?
+    public let snapshot: RimeSnapshot?
+    public let handled: Bool
+
+    public init(commit: String?, snapshot: RimeSnapshot?, handled: Bool = true) {
+        self.commit = commit
+        self.snapshot = snapshot
+        self.handled = handled
+    }
+}
+
+public final class RimeEngine: @unchecked Sendable {
+    public static let shared = RimeEngine()
+
+    private let queue = DispatchQueue(label: "com.gnawlrak.liquid.rime", qos: .userInitiated)
+    private let stateLock = NSLock()
+    private var loaded = false
+    private var initialized = false
+    private var ready = false
+
+    private init() {}
+
+    public var isReady: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return ready
+    }
+
+    public var isMaintenance: Bool {
+        liquid_rime_is_maintenance()
+    }
+
+    public func prepare() {
+        queue.async { [weak self] in
+            self?.prepareLocked()
+        }
+    }
+
+    public func prepareAndWait(userDirectory: URL? = nil) {
+        queue.sync { [weak self] in
+            self?.prepareLocked(userDirectory: userDirectory)
+        }
+    }
+
+    private func prepareLocked(userDirectory: URL? = nil) {
+        guard !initialized else { return }
+        LiquidLog.write("prepare: start")
+        guard let frameworks = Self.frameworkDirectory() else {
+            LiquidLog.write("prepare: missing framework directory")
+            return
+        }
+
+        let library = frameworks.appendingPathComponent("librime.1.dylib")
+        guard FileManager.default.fileExists(atPath: library.path) else {
+            LiquidLog.write("prepare: missing \(library.path)")
+            return
+        }
+        guard liquid_rime_load(library.path) else {
+            LiquidLog.write("prepare: failed to load librime")
+            return
+        }
+
+        let pluginDirectory = frameworks.appendingPathComponent("rime-plugins", isDirectory: true)
+        if let plugins = try? FileManager.default.contentsOfDirectory(
+            at: pluginDirectory,
+            includingPropertiesForKeys: nil
+        ) {
+            for plugin in plugins where plugin.pathExtension == "dylib" {
+                if !liquid_rime_load_plugin(plugin.path) {
+                    LiquidLog.write("prepare: failed to load plugin \(plugin.lastPathComponent)")
+                }
+            }
+        }
+
+        let userDirectory = userDirectory ?? Self.userDirectory()
+        try? FileManager.default.createDirectory(at: userDirectory, withIntermediateDirectories: true)
+        Self.ensureCandidatePageSize(in: userDirectory)
+        let logDirectory = userDirectory.appendingPathComponent("logs", isDirectory: true)
+        try? FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
+
+        let sharedDirectory = Self.sharedDirectory()
+        let prebuiltDirectory = sharedDirectory.appendingPathComponent("build", isDirectory: true)
+        let prebuilt = FileManager.default.fileExists(atPath: prebuiltDirectory.path)
+            ? prebuiltDirectory.path
+            : nil
+
+        guard liquid_rime_init(
+            sharedDirectory.path,
+            userDirectory.path,
+            prebuilt,
+            logDirectory.path
+        ) else {
+            LiquidLog.write("prepare: initialize failed")
+            return
+        }
+
+        liquid_rime_set_notification_handler(rimeNotificationHandler, nil)
+        LiquidLog.write("prepare: version \(liquid_rime_version().map { String(cString: $0) } ?? "unknown")")
+        LiquidLog.write("prepare: shared=\(sharedDirectory.path) user=\(userDirectory.path)")
+
+        let maintenanceStarted = liquid_rime_start_maintenance()
+        if maintenanceStarted || liquid_rime_is_maintenance() {
+            LiquidLog.write("prepare: joining maintenance")
+            liquid_rime_join_maintenance()
+        }
+
+        stateLock.lock()
+        initialized = true
+        ready = !liquid_rime_is_maintenance()
+        stateLock.unlock()
+        LiquidLog.write("prepare: ready=\(isReady)")
+    }
+
+    public func createSession(schema: String = "rime_ice") -> UInt {
+        queue.sync {
+            guard isReady else { return 0 }
+            let session = liquid_rime_create_session()
+            if session != 0 {
+                _ = liquid_rime_select_schema(session, schema)
+            }
+            LiquidLog.write("session: create \(session) schema=\(schema)")
+            return session
+        }
+    }
+
+    public func destroySession(_ session: UInt) {
+        queue.async {
+            liquid_rime_destroy_session(session)
+        }
+    }
+
+    public func waitForPendingOperations() {
+        queue.sync {}
+    }
+
+    public func step(_ session: UInt, keyCode: Int32, mask: Int32) -> RimeStep {
+        queue.sync {
+            guard isReady, session != 0 else {
+                LiquidLog.write("step: not ready ready=\(isReady) session=\(session)")
+                return RimeStep(commit: nil, snapshot: nil)
+            }
+            let handled = liquid_rime_process_key(session, keyCode, mask)
+            let commit = readCommit(session)
+            let snapshot = readSnapshot(session)
+            let candidates = snapshot?.candidates.map(\.text).joined(separator: "|") ?? "-"
+            LiquidLog.write("step: key=\(keyCode) mask=\(mask) handled=\(handled) commit=\(commit ?? "-") preedit=\(snapshot?.preedit ?? "-") ascii=\(snapshot?.isAsciiMode ?? false) composing=\(snapshot?.isComposing ?? false) candidates=\(candidates)")
+            return RimeStep(commit: commit, snapshot: snapshot, handled: handled)
+        }
+    }
+
+    public func select(_ session: UInt, index: Int) -> RimeStep {
+        queue.sync {
+            guard isReady, session != 0 else {
+                return RimeStep(commit: nil, snapshot: nil)
+            }
+            _ = liquid_rime_select_candidate(session, Int32(index))
+            let commit = readCommit(session)
+            let snapshot = readSnapshot(session)
+            return RimeStep(commit: commit, snapshot: snapshot)
+        }
+    }
+
+    public func changePage(_ session: UInt, backward: Bool) -> RimeStep {
+        queue.sync {
+            guard isReady, session != 0 else {
+                return RimeStep(commit: nil, snapshot: nil)
+            }
+            _ = liquid_rime_change_page(session, backward)
+            let commit = readCommit(session)
+            let snapshot = readSnapshot(session)
+            return RimeStep(commit: commit, snapshot: snapshot)
+        }
+    }
+
+    public func snapshot(_ session: UInt) -> RimeSnapshot? {
+        queue.sync {
+            guard isReady, session != 0 else { return nil }
+            return readSnapshot(session)
+        }
+    }
+
+    public struct FlatCandidate: Sendable {
+        public let text: String
+        public let page: Int
+        public let indexInPage: Int
+
+        public init(text: String, page: Int, indexInPage: Int) {
+            self.text = text
+            self.page = page
+            self.indexInPage = indexInPage
+        }
+    }
+
+    /// 收集当前页及后续页的候选,结束后恢复到原页(展开网格用)
+    public func collectCandidates(_ session: UInt, maxPages: Int = 4) -> ([FlatCandidate], Int) {
+        queue.sync {
+            guard isReady, session != 0, let current = readSnapshot(session) else { return ([], 0) }
+            let currentPage = current.page
+            var page = currentPage
+            while page > 0 {
+                _ = liquid_rime_change_page(session, true)
+                page -= 1
+            }
+            var flat: [FlatCandidate] = []
+            var p = 0
+            let limit = max(maxPages, currentPage + 1)
+            while p < limit {
+                guard let snap = readSnapshot(session) else { break }
+                for (i, c) in snap.candidates.enumerated() {
+                    flat.append(FlatCandidate(text: c.text, page: p, indexInPage: i))
+                }
+                if snap.isLastPage { break }
+                _ = liquid_rime_change_page(session, false)
+                p += 1
+            }
+            var cur = p
+            while cur > currentPage {
+                _ = liquid_rime_change_page(session, true)
+                cur -= 1
+            }
+            while cur < currentPage {
+                _ = liquid_rime_change_page(session, false)
+                cur += 1
+            }
+            return (flat, currentPage)
+        }
+    }
+
+    /// 从当前页导航到目标页并选中页内候选
+    public func selectAt(_ session: UInt, page targetPage: Int, indexInPage: Int, currentPage: Int,
+                         expectedText: String? = nil) -> RimeStep {
+        queue.sync {
+            guard isReady, session != 0 else {
+                return RimeStep(commit: nil, snapshot: nil, handled: false)
+            }
+            var cur = currentPage
+            func move(to page: Int) {
+                while cur != page {
+                    let backward = cur > page
+                    guard liquid_rime_change_page(session, backward) else { break }
+                    cur += backward ? -1 : 1
+                }
+            }
+            move(to: targetPage)
+            if let expectedText {
+                guard let snap = readSnapshot(session), snap.page == targetPage,
+                      snap.candidates.indices.contains(indexInPage), snap.candidates[indexInPage].text == expectedText else {
+                    move(to: currentPage)
+                    return RimeStep(commit: nil, snapshot: readSnapshot(session), handled: false)
+                }
+            }
+            let handled = liquid_rime_select_candidate(session, Int32(indexInPage))
+            let commit = readCommit(session)
+            return RimeStep(commit: commit, snapshot: readSnapshot(session), handled: handled)
+        }
+    }
+
+    public func clear(_ session: UInt) {
+        queue.sync {
+            guard session != 0 else { return }
+            liquid_rime_clear_composition(session)
+        }
+    }
+
+    public func setOption(_ session: UInt, _ name: String, _ value: Bool) {
+        queue.sync {
+            guard session != 0 else { return }
+            _ = liquid_rime_set_option(session, name, value)
+        }
+    }
+
+    public func getInput(_ session: UInt) -> String? {
+        queue.sync {
+            guard session != 0, let pointer = liquid_rime_get_input(session) else { return nil }
+            return String(cString: pointer)
+        }
+    }
+
+    public func getOption(_ session: UInt, _ name: String) -> Bool {
+        queue.sync {
+            guard session != 0 else { return false }
+            return liquid_rime_get_option(session, name)
+        }
+    }
+
+    public func getCaretPosition(_ session: UInt) -> Int {
+        queue.sync {
+            guard session != 0 else { return 0 }
+            return Int(liquid_rime_get_caret_pos(session))
+        }
+    }
+
+    public func setCaretPosition(_ session: UInt, _ position: Int) {
+        queue.sync {
+            guard session != 0 else { return }
+            liquid_rime_set_caret_pos(session, Int32(position))
+        }
+    }
+
+    /// 重新部署（设置页「部署」用）。会阻塞到部署完成。
+    public func redeploy() -> Bool {
+        queue.sync {
+            guard isReady else { return false }
+            guard liquid_rime_start_maintenance() || liquid_rime_is_maintenance() else { return false }
+            liquid_rime_join_maintenance()
+            return true
+        }
+    }
+
+    private func readCommit(_ session: UInt) -> String? {
+        var commit: UnsafeMutablePointer<CChar>?
+        guard liquid_rime_get_commit(session, &commit), let commit else { return nil }
+        defer { liquid_rime_free_commit(commit) }
+        return String(cString: commit)
+    }
+
+    private func readSnapshot(_ session: UInt) -> RimeSnapshot? {
+        var context = LiquidRimeContext()
+        guard liquid_rime_get_context(session, &context) else { return nil }
+        defer { liquid_rime_free_context(&context) }
+
+        var candidates: [RimeCandidate] = []
+        if let list = context.candidates {
+            for index in 0..<Int(context.num_candidates) {
+                let item = list[index]
+                let text = item.text.map { String(cString: $0) } ?? ""
+                let comment = item.comment.map { String(cString: $0) }
+                candidates.append(RimeCandidate(text: text, comment: comment))
+            }
+        }
+
+        return RimeSnapshot(
+            preedit: context.preedit.map { String(cString: $0) } ?? "",
+            cursorPosition: Int(context.cursor_pos),
+            selectionStart: Int(context.sel_start),
+            selectionEnd: Int(context.sel_end),
+            candidates: candidates,
+            highlighted: Int(context.highlighted),
+            page: Int(context.page_no),
+            isLastPage: context.is_last_page != 0,
+            commitPreview: context.commit_preview.map { String(cString: $0) },
+            isAsciiMode: context.is_ascii_mode != 0,
+            isComposing: context.is_composing != 0
+        )
+    }
+
+    private static func frameworkDirectory() -> URL? {
+        let relativePath = "Library/Input Methods/Squirrel.app/Contents/Frameworks"
+        let system = URL(fileURLWithPath: "/").appendingPathComponent(relativePath)
+        let user = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(relativePath)
+        return [system, user].first {
+            FileManager.default.fileExists(atPath: $0.appendingPathComponent("librime.1.dylib").path)
+        }
+    }
+
+    private static func sharedDirectory() -> URL {
+        if let override = ProcessInfo.processInfo.environment["LIQUID_RIME_SHARED_DIR"] {
+            return URL(fileURLWithPath: override)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/LiquidIME/Shared", isDirectory: true)
+    }
+
+    private static func userDirectory() -> URL {
+        if let override = ProcessInfo.processInfo.environment["LIQUID_RIME_USER_DIR"], !override.isEmpty {
+            return URL(fileURLWithPath: override, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/LiquidIME/Rime", isDirectory: true)
+    }
+
+    /// 首次运行给 Liquid 自己的 rime_ice 加 8 个候选/页；用户已有自定义则不覆盖。
+    private static func ensureCandidatePageSize(in directory: URL) {
+        let file = directory.appendingPathComponent("rime_ice.custom.yaml")
+        guard !FileManager.default.fileExists(atPath: file.path) else { return }
+        try? "patch:\n  menu/page_size: 8\n".write(to: file, atomically: true, encoding: .utf8)
+    }
+
+}
+
+private let rimeNotificationHandler: @convention(c) (
+    UnsafeMutableRawPointer?,
+    UInt,
+    UnsafePointer<CChar>?,
+    UnsafePointer<CChar>?
+) -> Void = { _, _, type, value in
+    guard let type, let value else { return }
+    fputs("rime: \(String(cString: type)) \(String(cString: value))\n", stderr)
+}

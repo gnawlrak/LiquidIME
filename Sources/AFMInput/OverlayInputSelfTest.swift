@@ -1,0 +1,109 @@
+import AppKit
+import InputMethodKit
+import RimeKit
+
+enum OverlayInputSelfTest {
+    private struct Failure: LocalizedError {
+        let message: String
+        var errorDescription: String? { message }
+    }
+
+    private final class Client: NSObject, IMKTextInput {
+        let identifier: String
+        let caret: NSRect
+        var marked = ""
+        var commits: [String] = []
+        var caretReads = 0
+
+        init(identifier: String, caret: NSRect) {
+            self.identifier = identifier
+            self.caret = caret
+        }
+
+        private func text(_ value: Any?) -> String {
+            (value as? NSAttributedString)?.string ?? (value as? String ?? "")
+        }
+
+        func insertText(_ value: Any?, replacementRange: NSRange) { commits.append(text(value)); marked = "" }
+        func setMarkedText(_ value: Any?, selectionRange: NSRange, replacementRange: NSRange) { marked = text(value) }
+        func attributes(forCharacterIndex index: Int, lineHeightRectangle: UnsafeMutablePointer<NSRect>?) -> [AnyHashable: Any]? {
+            caretReads += 1
+            lineHeightRectangle?.pointee = caret
+            return [:]
+        }
+        func selectedRange() -> NSRange { NSRange(location: 0, length: 0) }
+        func markedRange() -> NSRange { NSRange(location: marked.isEmpty ? NSNotFound : 0, length: marked.utf16.count) }
+        func attributedSubstring(from range: NSRange) -> NSAttributedString? { nil }
+        func length() -> Int { marked.utf16.count }
+        func characterIndex(for point: NSPoint, tracking mode: IMKLocationToOffsetMappingMode, inMarkedRange: UnsafeMutablePointer<ObjCBool>?) -> Int { NSNotFound }
+        func validAttributesForMarkedText() -> [Any]? { [] }
+        func overrideKeyboard(withKeyboardNamed name: String?) {}
+        func selectMode(_ mode: String?) {}
+        func supportsUnicode() -> Bool { true }
+        func bundleIdentifier() -> String? { identifier }
+        func windowLevel() -> CGWindowLevel { 0 }
+        func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool { false }
+        func uniqueClientIdentifierString() -> String? { identifier }
+        func string(from range: NSRange, actualRange: NSRangePointer?) -> String? { nil }
+        func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect { caret }
+    }
+
+    static func run() throws {
+        let environment = ProcessInfo.processInfo.environment
+        let home = FileManager.default.homeDirectoryForCurrentUser.resolvingSymlinksInPath()
+        guard let isolatedPath = environment["CFFIXED_USER_HOME"],
+              home == URL(fileURLWithPath: isolatedPath, isDirectory: true).resolvingSymlinksInPath(),
+              home.lastPathComponent.hasPrefix("liquid-overlay-"),
+              environment["LIQUID_RIME_SHARED_DIR"] != nil else {
+            throw Failure(message: "Use a fresh liquid-overlay-… test home and LIQUID_RIME_SHARED_DIR")
+        }
+        _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        guard let screenName = environment["LIQUID_PREVIEW_SCREEN"],
+              let screen = NSScreen.screens.first(where: { $0.localizedName == screenName }) else {
+            throw Failure(message: "Set LIQUID_PREVIEW_SCREEN to the target virtual display")
+        }
+        let caret = NSRect(x: screen.visibleFrame.minX + 80, y: screen.visibleFrame.midY, width: 1, height: 18)
+        let overlay = Client(identifier: "com.apple.Spotlight", caret: caret)
+        guard let front = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, front != overlay.identifier else {
+            throw Failure(message: "The fixture requires a frontmost application other than Spotlight")
+        }
+        RimeEngine.shared.prepareAndWait()
+        guard RimeEngine.shared.isReady else { throw Failure(message: "Rime not ready") }
+        let host = Client(identifier: front, caret: caret.offsetBy(dx: 0, dy: 140))
+        let overlayController = InputController(server: nil, delegate: nil, client: nil)!
+        let hostController = InputController(server: nil, delegate: nil, client: nil)!
+        func key(_ controller: InputController, _ client: Client, _ text: String, _ code: UInt16, flags: NSEvent.ModifierFlags = []) -> Bool {
+            let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0,
+                                        windowNumber: 0, context: nil, characters: text,
+                                        charactersIgnoringModifiers: text, isARepeat: false, keyCode: code)
+            return controller.handle(event, client: client)
+        }
+        func typeNihao() throws {
+            for (letter, code) in zip("nihao", [UInt16(45), 34, 4, 0, 31]) {
+                guard key(overlayController, overlay, String(letter), code) else { throw Failure(message: "Unhandled \(letter)") }
+            }
+            guard overlay.marked.replacingOccurrences(of: " ", with: "") == "nihao", overlay.caretReads > 0 else {
+                throw Failure(message: "Five keys consumed, marked='\(overlay.marked)', candidate caret reads=\(overlay.caretReads)")
+            }
+        }
+        overlayController.activateServer(overlay)
+        try typeNihao()
+        guard !key(overlayController, overlay, " ", 49, flags: .command),
+              key(overlayController, overlay, " ", 49), overlay.commits == ["你好"], overlay.marked.isEmpty else {
+            throw Failure(message: "Command-Space or Chinese commit failed: \(overlay.commits)")
+        }
+        try typeNihao()
+        hostController.activateServer(host)
+        guard key(hostController, host, "a", 0), host.marked == "a" else { throw Failure(message: "Host did not receive its own preedit") }
+        let previousReads = overlay.caretReads
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 1))
+        guard overlay.caretReads == previousReads, host.marked == "a" else { throw Failure(message: "Late overlay result repainted the host panel") }
+        overlayController.deactivateServer(overlay)
+        guard NSApp.windows.contains(where: { $0 is NSPanel && $0.isVisible && $0.screen == screen }),
+              key(hostController, host, "\u{1B}", 53), host.marked.isEmpty, host.commits.isEmpty else {
+            throw Failure(message: "Late overlay deactivation disturbed the host composition")
+        }
+        hostController.deactivateServer(host)
+        print("PASS: non-frontmost IMK client: nihao → 你好; Command-Space passed through; delayed suggestions and deactivation did not disturb the next client")
+    }
+}

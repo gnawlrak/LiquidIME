@@ -1,0 +1,4 @@
+module CRimeStd {
+    umbrella header "CRimeStd.h"
+    export *
+}

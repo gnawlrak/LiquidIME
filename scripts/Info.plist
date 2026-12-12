@@ -1,0 +1,45 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
+    <key>CFBundleExecutable</key><string>LiquidInput</string>
+    <key>CFBundleIdentifier</key><string>com.gnawlrak.inputmethod.liquidime</string>
+    <key>CFBundleName</key><string>LiquidIME</string>
+    <key>CFBundleDisplayName</key><string>LiquidIME</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>0.2.0</string>
+    <key>CFBundleVersion</key><string>3</string>
+    <key>CFBundleIconFile</key><string>AppIcon</string>
+    <key>LSMinimumSystemVersion</key><string>27.0</string>
+    <key>LSUIElement</key><true/>
+    <key>TICapsLockLanguageSwitchCapable</key><true/>
+    <key>InputMethodConnectionName</key><string>com.gnawlrak.inputmethod.liquidime_Connection</string>
+    <key>InputMethodServerControllerClass</key><string>afm_input.InputController</string>
+    <key>TISIntendedLanguage</key><string>zh-Hans</string>
+    <key>tsInputMethodCharacterRepertoireKey</key><array><string>Hans</string></array>
+    <key>tsInputMethodIconFileKey</key><string>menu_icon.pdf</string>
+    <key>ComponentInputModeDict</key>
+    <dict>
+        <key>tsInputModeListKey</key>
+        <dict>
+            <key>com.gnawlrak.inputmethod.liquidime.Hans</key>
+            <dict>
+                <key>TISInputSourceID</key><string>com.gnawlrak.inputmethod.liquidime.Hans</string>
+                <key>TISIntendedLanguage</key><string>zh-Hans</string>
+                <key>tsInputModeMenuIconFileKey</key><string>menu_icon.pdf</string>
+                <key>tsInputModeAlternateMenuIconFileKey</key><string>menu_icon.pdf</string>
+                <key>tsInputModePaletteIconFileKey</key><string>menu_icon.pdf</string>
+                <key>tsInputModeCharacterRepertoireKey</key><array><string>Hans</string></array>
+                <key>tsInputModeDefaultStateKey</key><true/>
+                <key>tsInputModeIsVisibleKey</key><true/>
+                <key>tsInputModeKeyEquivalentModifiersKey</key><integer>4608</integer>
+                <key>tsInputModePrimaryInScriptKey</key><true/>
+                <key>tsInputModeScriptKey</key><string>smUnicodeScript</string>
+            </dict>
+        </dict>
+        <key>tsVisibleInputModeOrderedArrayKey</key>
+        <array><string>com.gnawlrak.inputmethod.liquidime.Hans</string></array>
+    </dict>
+</dict>
+</plist>
