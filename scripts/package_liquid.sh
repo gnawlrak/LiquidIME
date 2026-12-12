@@ -8,7 +8,7 @@ output=$(mktemp -d "$PWD/build/local.XXXXXXXX")
 app="$output/LiquidIME.app"
 resources="$app/Contents/Resources"
 mkdir -p "$app/Contents/MacOS" "$resources"
-cp .build/release/afm-input "$app/Contents/MacOS/LiquidInput"
+xcrun strip -S -o "$app/Contents/MacOS/LiquidInput" .build/release/afm-input
 cp scripts/Info.plist "$app/Contents/Info.plist"
 cp LICENSE THIRD_PARTY.md "$resources/"
 cp -R LICENSES "$resources/"
