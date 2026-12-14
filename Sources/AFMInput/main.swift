@@ -112,8 +112,9 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         for (index, step) in steps.enumerated() {
             let timer = Timer(timeInterval: delay, repeats: false) { _ in
                 MainActor.assumeIsolated {
-                    guard let control = categoryControl(in: panel.contentView), control.role == .tabs else {
-                        DebugLog.error("footer check: no native tab control"); exit(1)
+                    let previousDrag = index > 0 && steps[index - 1].type != .leftMouseUp ? steps[index - 1].fraction : nil
+                    guard let control = categoryControl(in: panel.contentView), control.hasExpectedIndicator(duringDragAt: previousDrag) else {
+                        DebugLog.error("footer check: missing or misplaced indicator at step \(index)"); exit(1)
                     }
                     let (type, fraction, offsetY, expected, _) = step
                     guard self.selectedCategory == expected else {
@@ -136,7 +137,7 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard self.selectedCategory == .frequency, self.checkedFooterSelections == [.decompose, .frequency] else {
                 DebugLog.error("footer check: unexpected commits \(self.checkedFooterSelections)"); exit(1)
             }
-            DebugLog.log("footer check: native tabs, drag, tap, cancel, single commits and non-key panel passed")
+            DebugLog.log("footer check: indicator, drag, tap, cancel, single commits and non-key panel passed")
             NSApp.terminate(nil)
         }
     }

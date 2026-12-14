@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "LiquidIME",
-    platforms: [.macOS("27.0")],
+    platforms: [.macOS("26.0")],
     targets: [
         .target(name: "CRime", path: "Sources/CRime", publicHeadersPath: "include"),
         .target(name: "CRimeStd", path: "Sources/CRimeStd", publicHeadersPath: "include"),

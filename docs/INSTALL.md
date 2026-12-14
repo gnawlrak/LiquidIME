@@ -4,7 +4,7 @@
 
 ## 安装预编译版
 
-预编译版适用于 **Apple 芯片、macOS 27 或更新版本**，不需要 Xcode。发布包不含 `librime`、Rime 插件和雾凇词库，不能只装一个 App 就直接输入中文。
+预编译版适用于 **Apple 芯片**，最低系统版本以对应发布说明为准。v0.2.0 要求 macOS 27。macOS 26 用户可按下方步骤从当前源码构建。发布包需要另行准备 `librime`、Rime 插件和雾凇词库。
 
 1. **安装鼠须管并下载 LiquidIME。** 从[鼠须管发布页](https://github.com/rime/squirrel/releases)安装鼠须管，再从 [LiquidIME 发布页](https://github.com/gnawlrak/LiquidIME/releases/latest)下载并解压 `LiquidIME-*-macos-arm64.zip`。
 2. **准备词库。** 在解压后的目录运行 `zsh setup_rime.sh` 下载雾凇拼音。已经为 LiquidIME 准备好词库的用户可跳过。
@@ -20,7 +20,7 @@
 
 ## 从源码构建
 
-需要 macOS 27 或更新版本、支持 macOS 27 SDK 的 Xcode（Swift 6.2 或更新版本），以及已安装的[鼠须管](https://github.com/rime/squirrel/releases)。LiquidIME 从鼠须管加载 `librime.1.dylib` 和 Rime 插件，但两者的用户词库独立。
+最低部署版本为 macOS 26.0。需要 Swift 6.2 或更高版本，以及已安装的[鼠须管](https://github.com/rime/squirrel/releases)。推荐使用 macOS 27 SDK 构建，生成的同一个 App 可按系统版本选择底栏和云模型接口。使用 26 SDK 构建时固定采用兼容实现。端侧模型版本与支持的语言由当前系统提供。LiquidIME 从鼠须管加载 `librime.1.dylib` 和 Rime 插件，两者的用户词库独立。
 
 在源码仓库根目录运行：
 

@@ -39,12 +39,10 @@ public final class FMReranker {
         if ModelPrefs.cloudEnabled, let cfg = CloudProviderModel.configured() {
             let t0 = Date()
             do {
-                let session = LanguageModelSession(model: CloudProviderModel(config: cfg),
-                                                   instructions: instructions)
-                let resp = try await session.respond(to: prompt)
+                let response = try await CloudProviderModel(config: cfg).respond(instructions: instructions, prompt: prompt)
                 let ms = String(format: "%.0f", -t0.timeIntervalSinceNow * 1000)
-                DebugLog.log("云端响应[\(label)](\(ms)ms, \(cfg.modelName)): '\(resp.content.prefix(40))'")
-                return resp.content
+                DebugLog.log("云端响应[\(label)](\(ms)ms, \(cfg.modelName)): '\(response.prefix(40))'")
+                return response
             } catch {
                 let ms = String(format: "%.0f", -t0.timeIntervalSinceNow * 1000)
                 DebugLog.error("云端[\(label)]失败(\(ms)ms) → 回落端侧 FM: \(error)")

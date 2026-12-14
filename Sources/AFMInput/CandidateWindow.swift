@@ -1304,7 +1304,9 @@ private final class CandidatePanelContainer: NSView {
         viewport.layer?.cornerCurve = .continuous
         viewport.addSubview(host)
         glass.cornerRadius = 15.5
-        glass.effectIsInteractive = false
+        #if canImport(AppKit, _version: 2700)
+        if #available(macOS 27.0, *) { glass.effectIsInteractive = false }
+        #endif
         glass.contentView = viewport
         addSubview(glass)
     }

@@ -11,7 +11,7 @@
     <key>CFBundleShortVersionString</key><string>0.2.0</string>
     <key>CFBundleVersion</key><string>3</string>
     <key>CFBundleIconFile</key><string>AppIcon</string>
-    <key>LSMinimumSystemVersion</key><string>27.0</string>
+    <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>LSUIElement</key><true/>
     <key>TICapsLockLanguageSwitchCapable</key><true/>
     <key>InputMethodConnectionName</key><string>com.gnawlrak.inputmethod.liquidime_Connection</string>
