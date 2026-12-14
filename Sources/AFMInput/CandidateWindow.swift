@@ -19,7 +19,7 @@ struct CandidateItem: Identifiable, Equatable {
     var id: Int { index }
     let index: Int      // 全局下标(跨窗口连续)
     let text: String
-    let isAI: Bool      // FM 重排提到首位时显示 ✦
+    let isAI: Bool
     var label: Int? = nil // 网格态当前行显示的 1-6 序号(其他行不显示)
     var detail: String? = nil // 分类详情：部首字形 / N画 / 拆字码
     var groupLabel: String? = nil // 部首/笔画分组：组内第一项携带
@@ -64,11 +64,10 @@ enum CandidateBarMetrics {
         guard !items.isEmpty else { return 0 }
         let available = max(0, width - 2 * CandidatePanelLayout.insetH - chevronReserve)
         let numberWidth: CGFloat = items.count > 9 ? 11 : 8
+        let font = NSFont.systemFont(ofSize: CGFloat(fontSize))
         var used: CGFloat = 0
         var count = 0
         for item in items.prefix(itemLimit) {
-            let font = NSFont.systemFont(ofSize: CGFloat(fontSize),
-                                         weight: item.isAI ? .semibold : .regular)
             let textWidth = (item.text as NSString).size(withAttributes: [.font: font]).width
             let next = used + (count == 0 ? 0 : 1)
                 + textWidth + numberWidth + 1 + cellPadding * 2 + 2
@@ -549,7 +548,7 @@ struct CandidateBarView: View {
         return HStack(spacing: 1) {
             ForEach(window) { item in
                 CandidateCell(item: item,
-                              number: item.isAI ? "\u{F8FF}" : "\(item.index + 1)",
+                              number: "\(item.index + 1)",
                               active: item.index == barSelectedIndex,
                               gridCell: false,
                               showsNumber: true,
@@ -600,7 +599,7 @@ struct CandidateBarView: View {
         return HStack(spacing: 3) {
             ForEach(windowStart < end ? Array(items[windowStart..<end]) : []) { item in
                 CandidateCell(item: item,
-                              number: item.isAI ? "\u{F8FF}" : "\(item.index - windowStart + 1)",
+                              number: "\(item.index - windowStart + 1)",
                               active: true, ghost: true)
             }
         }
@@ -674,9 +673,12 @@ private struct CandidateCell: View {
                             .foregroundStyle(ghost
                                 ? AnyShapeStyle(.cyan)
                                 : (active ? AnyShapeStyle(accentDarkText ? Color.black.opacity(0.65) : Color.white.opacity(0.75))
-                                   : (item.isAI ? AnyShapeStyle(.cyan) : AnyShapeStyle(.secondary))))
+                                   : AnyShapeStyle(.secondary)))
                             .frame(width: numberWidth)
                             .baselineOffset(-1)
+                            .modifier(CandidateRecommendationBadge(
+                                visible: item.isAI, numbered: true,
+                                color: active && !ghost ? (accentDarkText ? .black : .white) : accentColor))
                     }
                     Text(item.text)
                         .font(.system(size: CGFloat(textFontSize), weight: active || ghost ? .semibold : .regular))
@@ -694,6 +696,24 @@ private struct CandidateCell: View {
                         Capsule().fill(accentColor)
                     }
                 }
+            }
+        }
+    }
+}
+
+private struct CandidateRecommendationBadge: ViewModifier {
+    let visible: Bool
+    let numbered: Bool
+    let color: Color
+
+    func body(content: Content) -> some View {
+        content.overlay(alignment: numbered ? .bottom : .center) {
+            if visible {
+                Image(systemName: "sparkle")
+                    .font(.system(size: 6, weight: .semibold))
+                    .foregroundStyle(color)
+                    .offset(y: numbered ? 5 : 0)
+                    .accessibilityHidden(true)
             }
         }
     }
@@ -792,7 +812,7 @@ struct DropletOverlayView: View {
         if let cf = model.cellFrame,
            let item = model.items.first(where: { $0.index == model.selectedIndex }) {
             CandidateCell(item: item,
-                          number: item.isAI ? "\u{F8FF}" : "\(model.selectedIndex % 8 + 1)",
+                          number: item.label.map(String.init) ?? "\(model.selectedIndex % 8 + 1)",
                           active: true, ghost: true, gridCell: true)
                 .frame(width: cf.width, height: cf.height)
                 .offset(x: cf.minX, y: cf.minY)
@@ -953,13 +973,16 @@ private struct CandidateGridView: View {
             for: textWidth(item.text), minimumCellWidth: minimumCellWidth,
             numberSlotWidth: numberSlotWidth)
         return HStack(spacing: 1) {
-            Text(item.label.map(String.init) ?? "")
+            Text(item.label.map(String.init) ?? " ")
                 .font(.system(size: 10, weight: .semibold))
                 .foregroundStyle(selected
                     ? AnyShapeStyle(accentDarkText ? Color.black.opacity(0.65) : Color.white.opacity(0.8))
                     : AnyShapeStyle(.secondary))
                 .frame(width: labelWidth, alignment: .leading)
                 .opacity(item.label == nil ? 0 : 1)
+                .modifier(CandidateRecommendationBadge(
+                    visible: item.isAI, numbered: item.label != nil,
+                    color: selected ? (accentDarkText ? .black : .white) : accentColor))
             Text(item.text)
                 .font(.system(size: CGFloat(fontSize), weight: selected ? .semibold : .regular))
                 .foregroundStyle(selected
@@ -1016,6 +1039,8 @@ final class CandidateWindowController: NSObject {
     private var onSelectGrid: (Int) -> Void = { _ in }
     private var onToggleExpand: () -> Void = {}
     private var lastCaret = NSRect.null
+    private var pendingCaret: NSRect?
+    private var lastAnchorClientID = ""
     private var placement: Placement?
     private var reveal: CGFloat = 0
     private var motion: DisclosureMotion?
@@ -1125,11 +1150,10 @@ final class CandidateWindowController: NSObject {
         self.onSelectGrid = onSelectGrid
         self.onToggleExpand = onToggleExpand
 
-        if !caretRect.isNull, caretRect.height > 0, caretRect.minX.isFinite, caretRect.minY.isFinite,
-           caretRect.maxX.isFinite, caretRect.maxY.isFinite {
-            lastCaret = caretRect
-        }
-        let nextPlacement = Self.place(at: lastCaret, hasCategoryFooter: !symbolGrid && !nameGrid)
+        updateAnchor(caretRect)
+        let nextPlacement = Self.place(
+            at: lastCaret,
+            hasCategoryFooter: !symbolGrid && !nameGrid)
         let signature = ContentSignature(
             barItems: barItems, barSelectedIndex: barSelectedIndex,
             barItemLimit: barItemLimit,
@@ -1183,9 +1207,24 @@ final class CandidateWindowController: NSObject {
         }
     }
 
+    func setAnchorClient(_ identifier: String) {
+        guard identifier != lastAnchorClientID else { return }
+        lastAnchorClientID = identifier
+        pendingCaret = nil
+        lastCaret = .null
+    }
+
+    private static func screen(for caret: NSRect) -> NSScreen? {
+        guard !caret.isNull, caret.origin != .zero,
+              caret.origin.x.isFinite, caret.origin.y.isFinite,
+              (0..<4000).contains(caret.size.width),
+              caret.size.height > 0, caret.size.height < 200 else { return nil }
+        let point = NSPoint(x: caret.minX, y: caret.midY)
+        return NSScreen.screens.first { $0.frame.contains(point) }
+    }
+
     private static func place(at caret: NSRect, hasCategoryFooter: Bool) -> Placement {
-        let screen = NSScreen.screens.first { $0.frame.contains(NSPoint(x: caret.midX, y: caret.midY)) }
-            ?? NSScreen.main
+        let screen = screen(for: caret) ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let scale = screen?.backingScaleFactor ?? 1
         let available = visible.insetBy(dx: marginH + screenInset, dy: marginV + screenInset)
@@ -1206,6 +1245,26 @@ final class CandidateWindowController: NSObject {
         return Placement(layout: layout,
                          left: (min(max(left, available.minX), available.maxX - width) * scale).rounded() / scale,
                          edge: (edge * scale).rounded() / scale, growsUp: growsUp, scale: scale)
+    }
+
+    private func updateAnchor(_ candidate: NSRect) {
+        let previousScreen = Self.screen(for: lastCaret)
+        guard let currentScreen = Self.screen(for: candidate) else {
+            pendingCaret = nil
+            if previousScreen == nil { lastCaret = .null }
+            return
+        }
+        if currentScreen == previousScreen,
+           max(abs(candidate.minX - lastCaret.minX), abs(candidate.midY - lastCaret.midY)) > 400 {
+            guard let pendingCaret, Self.screen(for: pendingCaret) == currentScreen,
+                  abs(candidate.minX - pendingCaret.minX) <= 64,
+                  abs(candidate.midY - pendingCaret.midY) <= 32 else {
+                self.pendingCaret = candidate
+                return
+            }
+        }
+        pendingCaret = nil
+        lastCaret = candidate
     }
 
     private func setExpanded(_ expanded: Bool, in panel: NSPanel) {
@@ -1276,6 +1335,8 @@ final class CandidateWindowController: NSObject {
     func hide() {
         lastSignature = nil
         lastCaret = .null
+        pendingCaret = nil
+        lastAnchorClientID = ""
         placement = nil
         stopAnimation()
         reveal = 0

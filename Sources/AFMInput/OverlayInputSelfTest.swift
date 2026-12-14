@@ -11,6 +11,7 @@ enum OverlayInputSelfTest {
     private final class Client: NSObject, IMKTextInput {
         let identifier: String
         let caret: NSRect
+        var alternateCaret: NSRect?
         var marked = ""
         var commits: [String] = []
         var caretReads = 0
@@ -28,7 +29,7 @@ enum OverlayInputSelfTest {
         func setMarkedText(_ value: Any?, selectionRange: NSRange, replacementRange: NSRange) { marked = text(value) }
         func attributes(forCharacterIndex index: Int, lineHeightRectangle: UnsafeMutablePointer<NSRect>?) -> [AnyHashable: Any]? {
             caretReads += 1
-            lineHeightRectangle?.pointee = caret
+            lineHeightRectangle?.pointee = alternateCaret ?? caret
             return [:]
         }
         func selectedRange() -> NSRange { NSRange(location: 0, length: 0) }
@@ -88,6 +89,34 @@ enum OverlayInputSelfTest {
         }
         overlayController.activateServer(overlay)
         try typeNihao()
+        guard let candidatePanel = NSApp.windows.first(where: { $0 is NSPanel && $0.isVisible && $0.screen == screen }) else {
+            throw Failure(message: "candidate panel missing before caret rejection")
+        }
+        let stableFrame = candidatePanel.frame
+        func checkPosition(_ rect: NSRect, deleting: Bool, offset: CGFloat) throws {
+            overlay.alternateCaret = rect
+            let previousReads = overlay.caretReads
+            let handled = key(overlayController, overlay, deleting ? "\u{7F}" : "o", deleting ? 51 : 31)
+            let expected = stableFrame.offsetBy(dx: offset, dy: 0)
+            guard handled, overlay.caretReads > previousReads,
+                  overlay.marked.replacingOccurrences(of: " ", with: "") == (deleting ? "nihao" : "nihaoo"),
+                  candidatePanel.isVisible, candidatePanel.frame == expected else {
+                throw Failure(message: "caret \(rect), expected \(expected), got \(candidatePanel.frame), marked=\(overlay.marked)")
+            }
+        }
+        try checkPosition(NSRect(x: 0, y: 0, width: 0, height: 18), deleting: false, offset: 0)
+        try checkPosition(.null, deleting: true, offset: 0)
+        try checkPosition(caret.offsetBy(dx: -100_000, dy: 0), deleting: false, offset: 0)
+        var insertionPoint = caret.offsetBy(dx: 32, dy: 0)
+        insertionPoint.size.width = 0
+        try checkPosition(insertionPoint, deleting: true, offset: 32)
+        if screen.visibleFrame.width >= 1000 {
+            try checkPosition(caret.offsetBy(dx: 460, dy: 0), deleting: false, offset: 32)
+            try checkPosition(caret, deleting: true, offset: 0)
+            try checkPosition(caret.offsetBy(dx: 460, dy: 0), deleting: false, offset: 0)
+            try checkPosition(caret.offsetBy(dx: 468, dy: 0), deleting: true, offset: 468)
+        }
+        overlay.alternateCaret = nil
         guard !key(overlayController, overlay, " ", 49, flags: .command),
               key(overlayController, overlay, " ", 49), overlay.commits == ["你好"], overlay.marked.isEmpty else {
             throw Failure(message: "Command-Space or Chinese commit failed: \(overlay.commits)")

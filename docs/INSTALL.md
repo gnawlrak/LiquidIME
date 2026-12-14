@@ -4,7 +4,7 @@
 
 ## 安装预编译版
 
-预编译版适用于 **Apple 芯片**，最低系统版本以对应发布说明为准。v0.2.0 要求 macOS 27。macOS 26 用户可按下方步骤从当前源码构建。发布包需要另行准备 `librime`、Rime 插件和雾凇词库。
+v0.2.1 预编译版适用于 **Apple 芯片、macOS 26.0 或更新版本**。macOS 26 真机上的视觉效果和端侧模型仍待验证。发布包需要另行准备 `librime`、Rime 插件和雾凇词库。
 
 1. **安装鼠须管并下载 LiquidIME。** 从[鼠须管发布页](https://github.com/rime/squirrel/releases)安装鼠须管，再从 [LiquidIME 发布页](https://github.com/gnawlrak/LiquidIME/releases/latest)下载并解压 `LiquidIME-*-macos-arm64.zip`。
 2. **准备词库。** 在解压后的目录运行 `zsh setup_rime.sh` 下载雾凇拼音。已经为 LiquidIME 准备好词库的用户可跳过。
