@@ -6,8 +6,8 @@
 
 ## 2. 安装方式
 
-### 方式 A：安装包（推荐）
-1. 下载 `LiquidIME-<version>.pkg`（或 `.dmg` 拖入 `/Library/Input Methods`）。
+### 方式 A：安装包或 Homebrew Cask（推荐）
+1. 下载 `LiquidIME-<version>.pkg`（或 `.dmg` 拖入 `/Library/Input Methods`），或通过仓库 `Casks/liquidime.rb` 使用 Homebrew Cask 安装。
 2. 双击 `.pkg` 按向导完成安装（将安装到 `/Library/Input Methods/LiquidIME.app`）。
 3. 如首次安装，在 **系统设置 → 键盘 → 输入法 → 编辑…** 中添加 **LiquidIME**；若列表中暂未出现，注销并重新登录一次即可。
 
@@ -24,6 +24,6 @@ zsh scripts/setup_rime.sh
 ### 方式 C：从源码构建
 ```zsh
 swift build -c release --product afm-input
-zsh scripts/release_export.sh 0.2.2
+zsh scripts/release_export.sh 0.3.0
 ```
 构建产物位于 `build/release/LiquidIME.app`，也可运行 `zsh scripts/make_pkg.sh` / `zsh scripts/make_dmg.sh` 生成安装包。

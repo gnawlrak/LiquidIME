@@ -370,6 +370,10 @@ final class InputController: IMKInputController {
                 currentApp = app
                 updateAppOptions()
             }
+            ContextHotwordStore.shared.refresh(
+                hostBundleID: currentApp,
+                pid: NSWorkspace.shared.frontmostApplication?.processIdentifier
+            )
         }
         ensureSession()
         applyUserOptions()
@@ -469,6 +473,10 @@ final class InputController: IMKInputController {
         depItem.target = self
         menu.addItem(depItem)
 
+        let updateItem = NSMenuItem(title: "检查更新…", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
+        updateItem.target = self
+        menu.addItem(updateItem)
+
         menu.addItem(.separator())
 
         let tradItem = NSMenuItem(title: "繁體输出", action: #selector(toggleSimplification(_:)), keyEquivalent: "")
@@ -504,8 +512,11 @@ final class InputController: IMKInputController {
         logs.target = self
         menu.addItem(logs)
         menu.addItem(.separator())
+        let sceneName = UserPrefs.sceneRoutingEnabled
+            ? " · 场景：\(SceneRouter.effectiveScene(for: currentApp).displayName)"
+            : ""
         let learning = NSMenuItem(
-            title: "学习记录：\(PersonalRanking.shared.entryCount) 条 · Rime 用户词库运行中",
+            title: "学习记录：\(PersonalRanking.shared.entryCount) 条\(sceneName)",
             action: nil, keyEquivalent: "")
         learning.isEnabled = false
         menu.addItem(learning)
@@ -569,6 +580,10 @@ final class InputController: IMKInputController {
         DispatchQueue.main.async {
             DependencyChecker.showAlert()
         }
+    }
+
+    @objc private func checkForUpdates(_ sender: Any?) {
+        UpdateChecker.checkInteractive()
     }
 
     @objc private func toggleSimplification(_ sender: Any?) {
@@ -1911,6 +1926,7 @@ final class InputController: IMKInputController {
             ? barCandidates[barSelection] : nil
         var merged: [BarCandidate] = []
         var mergedSelection = 0
+        let activeScene = SceneRouter.effectiveScene(for: currentApp)
         (merged, mergedSelection) = Self.mergeBarCandidates(
             displayed: displayed,
             rimePage: rimePage,
@@ -1926,8 +1942,38 @@ final class InputController: IMKInputController {
             prefixCandidates: prefixCandidates,
             previous: previous,
             preserveFocus: barSelectionManual || keepingFocus,
-            hideEmoji: isShortInput(preedit)
+            hideEmoji: isShortInput(preedit) || (UserPrefs.sceneRoutingEnabled && activeScene.suppressEmojiOnNormalInput)
         )
+        // 上下文热词（窗口标题/可见文本 + 剪贴板）：纯内存、受 PrivacyGuard 保护；
+        // 绝不顶掉 Rime/个人学习首选 #1，插在 min(1, merged.count) 位置
+        if Self.isPurePinyin(preedit), !barSelectionManual, rimePage == 0, !merged.isEmpty {
+            let hotwords = ContextHotwordStore.shared.matches(
+                for: preedit,
+                hostBundleID: currentApp,
+                limit: activeScene.hotwordLimit,
+                scene: activeScene
+            )
+            if !hotwords.isEmpty {
+                let claimed = Set(merged.map(\.text))
+                let hotItems = hotwords
+                    .filter { !claimed.contains($0.display) }
+                    .map { match in
+                        BarCandidate(
+                            text: match.display,
+                            rime: nil,
+                            isAI: false,
+                            extra: ExtraSuggestion(display: match.display, commit: match.display, consumeSyllables: 0)
+                        )
+                    }
+                if !hotItems.isEmpty {
+                    let insertAt = min(1, merged.count)
+                    merged.insert(contentsOf: hotItems, at: insertAt)
+                    if mergedSelection >= insertAt {
+                        mergedSelection += hotItems.count
+                    }
+                }
+            }
+        }
         // 人名直达/混拼联想(gbrain,⌥N 同源):三档——
         //   首字母精确(900,如 zs:不可能是真词)→ 置顶;
         //   全拼精确(1000,如 diyiwei:与真词同码,曾抢「第一位」的首选)→ 让位首选插第 2;
@@ -3051,19 +3097,22 @@ final class InputController: IMKInputController {
             let context = await MainActor.run { Self.contextBeforeCaret(self.client) }
             // 短词重排必须有上文:句首无语境时 LLM 纯靠语感瞎猜(实测准确率极差),不预测
             guard isLong || !context.isEmpty else { return }
+            let sceneHint = SceneRouter.effectiveScene(for: hostID).fmHint
             let recommended: String?
             if isLong {
                 // LLM 整句直出（云端→端侧 FM→nil 静默回退）：不再从 Rime 候选里挑，
                 // 组句本身交给 Rime+八股文，LLM 只负责词典/语言模型覆盖不住的长句
                 recommended = await FMReranker.shared.predictSentence(
                     context: context,
-                    pinyin: preeditSnapshot.replacingOccurrences(of: " ", with: ""))
+                    pinyin: preeditSnapshot.replacingOccurrences(of: " ", with: ""),
+                    sceneHint: sceneHint)
             } else {
                 // 短词重排：从当前页候选里选,结果必是已有候选(rime 兜底提交)
                 if let best = await FMReranker.shared.rerank(
                     context: context,
                     pinyin: preeditSnapshot.replacingOccurrences(of: " ", with: ""),
-                    candidates: texts), texts.indices.contains(best) {
+                    candidates: texts,
+                    sceneHint: sceneHint), texts.indices.contains(best) {
                     recommended = texts[best]
                 } else {
                     recommended = nil

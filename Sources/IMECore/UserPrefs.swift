@@ -40,6 +40,21 @@ public enum UserPrefs {
         get { UserDefaults.standard.string(forKey: "LiquidSyncBackend") ?? "" }
         set { UserDefaults.standard.set(newValue, forKey: "LiquidSyncBackend") }
     }
+    /// 窗口上下文热词（仅内存，受 PrivacyGuard 黑名单与安全输入态保护；默认开）
+    public static var windowHotwordsEnabled: Bool {
+        get { bool("LiquidWindowHotwords", default: true) }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidWindowHotwords") }
+    }
+    /// 剪贴板热词（自动跳过密码与敏感类型，仅内存；默认开）
+    public static var clipboardHotwordsEnabled: Bool {
+        get { bool("LiquidClipboardHotwords", default: true) }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidClipboardHotwords") }
+    }
+    /// 场景化路由（按编程/聊天/文档自动微调候选与 AI 提示；默认开）
+    public static var sceneRoutingEnabled: Bool {
+        get { bool("LiquidSceneRouting", default: true) }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidSceneRouting") }
+    }
     /// 用户词频乘法 + 用户词库最高档(默认开;关 = 词典权重原样,学习数据保留)
     public static var userFreq: Bool { bool("AFMUserFreqEnabled", default: true) }
     /// 测试:固定透镜拖拽(droplet-relative-motion 支线移植)——拖拽时水滴钉在屏幕抓取点不动,

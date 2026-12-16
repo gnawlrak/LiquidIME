@@ -12,7 +12,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 DEV_ROOT="$PWD"
 
-VERSION="${1:-0.2.2}"
+VERSION="${1:-0.3.0}"
 EXPORT="/tmp/liquid-release-$VERSION"
 APP_NAME="LiquidIME"
 
@@ -65,6 +65,7 @@ rsync -a \
 cp README.md LICENSE "$EXPORT/" 2>/dev/null || true
 [[ -f THIRD_PARTY.md ]] && cp THIRD_PARTY.md "$EXPORT/"
 [[ -d LICENSES ]] && rsync -a LICENSES "$EXPORT/" 2>/dev/null || true
+[[ -d Casks ]] && rsync -a Casks "$EXPORT/" 2>/dev/null || true
 # 内部 atlas/legacy/screenshots 不随发布导出
 mkdir -p "$EXPORT/docs"
 rsync -a --exclude=atlas --exclude=legacy --exclude=screenshots docs/ "$EXPORT/docs/" 2>/dev/null || true
@@ -113,13 +114,13 @@ if [[ -f "$RIME_LIB_SRC/librime.1.dylib" ]]; then
 fi
 
 # ── 3) 发布身份替换(独立 bundle id/连接名/显示名/版本) ────────────────
-sed -i '' \
+sed -E -i '' \
     -e 's|com\.gnawlrak\.inputmethod\.liquid|com.gnawlrak.inputmethod.liquidime|g' \
     -e 's|build/Liquid\.app|build/LiquidIME.app|g' \
     -e 's|"Liquid"|"LiquidIME"|g' \
     -e 's|<string>Liquid</string>|<string>LiquidIME</string>|g' \
     -e 's|\.\./Vendor/rime|Vendor/rime|g' \
-    -e 's|<string>0\.2\.0</string>|<string>'"$VERSION"'</string>|' \
+    -e 's|<string>0\.[0-9]+\.[0-9]+</string>|<string>'"$VERSION"'</string>|' \
     "$EXPORT/scripts/package_liquid.sh"
 
 # ── 4) 构建(打包脚本处理 char-meta/lexicon/CoreML 模型/dict.bin 全部资产) ──

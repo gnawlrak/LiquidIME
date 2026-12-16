@@ -75,6 +75,7 @@ public final class FMReranker {
     /// 返回 FM 选中的候选在入参 candidates 中的下标;不可用/失败/无法解析返回 nil
     public func rerank(
         context: String, pinyin: String, candidates: [String],
+        sceneHint: String? = nil,
         allowOnDeviceFallback: Bool = true
     ) async -> Int? {
         guard !candidates.isEmpty else {
@@ -84,8 +85,9 @@ public final class FMReranker {
         let numbered = candidates.enumerated()
             .map { "\($0.offset + 1).\($0.element)" }
             .joined(separator: " ")
+        let sceneLine = sceneHint.flatMap { $0.isEmpty ? nil : "场景:\($0)\n" } ?? ""
         let prompt = """
-        上文:\(context.isEmpty ? "(句首)" : context)
+        \(sceneLine)上文:\(context.isEmpty ? "(句首)" : context)
         拼音:\(pinyin)
         候选:\(numbered)
         """
@@ -101,13 +103,14 @@ public final class FMReranker {
     }
 
     /// FM 整句预测:长拼音词典覆盖不住时,直接让模型出句子
-    public func predictSentence(context: String, pinyin: String) async -> String? {
+    public func predictSentence(context: String, pinyin: String, sceneHint: String? = nil) async -> String? {
         guard pinyin.count >= 4 else {
             DebugLog.log("FM 整句跳过: 长度=\(pinyin.count)")
             return nil
         }
+        let sceneLine = sceneHint.flatMap { $0.isEmpty ? nil : "场景:\($0)\n" } ?? ""
         let prompt = """
-        \(context.isEmpty ? "" : "上文:\(context)\n")拼音:\(pinyin)
+        \(sceneLine)\(context.isEmpty ? "" : "上文:\(context)\n")拼音:\(pinyin)
         把拼音转成中文,只输出中文本身,不要解释。
         """
         DebugLog.log("FM 整句请求: 拼音='\(pinyin)' 上文='\(context)'")

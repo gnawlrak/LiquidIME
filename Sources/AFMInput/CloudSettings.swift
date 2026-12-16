@@ -62,9 +62,12 @@ private struct CloudSettingsView: View {
     @State private var simplification = UserPrefs.simplification
     @State private var fmEnhance = UserPrefs.fmEnhance
     @State private var perAppMode = UserPrefs.perAppModeEnabled
+    @State private var sceneRouting = UserPrefs.sceneRoutingEnabled
     @State private var generalStatus = ""
 
     // 隐私
+    @State private var windowHotwords = UserPrefs.windowHotwordsEnabled
+    @State private var clipboardHotwords = UserPrefs.clipboardHotwordsEnabled
     @State private var customBlacklist = PrivacyGuard.customBlockedBundleIDs
     @State private var newBundleID = ""
     @State private var privacyStatus = ""
@@ -164,6 +167,10 @@ private struct CloudSettingsView: View {
                     .onChange(of: perAppMode) { _, newValue in
                         UserPrefs.perAppModeEnabled = newValue
                     }
+                Toggle("场景化路由（按编程/聊天/文档自动调节）", isOn: $sceneRouting)
+                    .onChange(of: sceneRouting) { _, newValue in
+                        UserPrefs.sceneRoutingEnabled = newValue
+                    }
             }
             .formStyle(.grouped)
 
@@ -181,6 +188,9 @@ private struct CloudSettingsView: View {
                 }
                 Button("依赖自检…") {
                     DependencyChecker.showAlert()
+                }
+                Button("检查更新…") {
+                    UpdateChecker.checkInteractive()
                 }
                 Button("清除按应用记忆") {
                     UserPrefs.clearPerAppAsciiOverrides()
@@ -202,6 +212,19 @@ private struct CloudSettingsView: View {
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
+
+            Form {
+                Toggle("窗口上下文热词（仅内存，受黑名单保护）", isOn: $windowHotwords)
+                    .onChange(of: windowHotwords) { _, newValue in
+                        UserPrefs.windowHotwordsEnabled = newValue
+                    }
+                Toggle("剪贴板热词（自动跳过密码与敏感类型）", isOn: $clipboardHotwords)
+                    .onChange(of: clipboardHotwords) { _, newValue in
+                        UserPrefs.clipboardHotwordsEnabled = newValue
+                    }
+            }
+            .formStyle(.grouped)
+            .frame(maxHeight: 110)
 
             HStack(spacing: 8) {
                 TextField("添加 Bundle ID（如 com.example.app）", text: $newBundleID)
@@ -250,6 +273,10 @@ private struct CloudSettingsView: View {
                     PrivacyGuard.resetCustomBlacklist()
                     customBlacklist = []
                     privacyStatus = "已清空自定义黑名单，保留内置安全屏蔽。"
+                }
+                Button("清空上下文热词缓存") {
+                    ContextHotwordStore.shared.clear()
+                    privacyStatus = "已清空内存中的窗口/剪贴板热词。"
                 }
                 Spacer()
                 Text(privacyStatus)

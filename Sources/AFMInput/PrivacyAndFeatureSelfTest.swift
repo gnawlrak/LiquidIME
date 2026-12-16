@@ -146,6 +146,129 @@ enum PrivacyAndFeatureSelfTest {
         UserPrefs.recordAppAsciiMode(true, for: "com.apple.Notes")
         try check(UserPrefs.preferredAsciiMode(for: "com.apple.Notes") == true, "per-app override did not persist")
 
-        print("PASS privacy guard, personal ranking maintenance, iCloud sync, custom names, schema check, per-app mode")
+        // 7. SceneRouter: 5 类场景分类、开关降级与行为标志
+        let origSceneRouting = UserPrefs.sceneRoutingEnabled
+        defer { UserPrefs.sceneRoutingEnabled = origSceneRouting }
+        UserPrefs.sceneRoutingEnabled = true
+        try check(SceneRouter.scene(for: "com.apple.dt.Xcode") == .code, "Xcode should map to .code")
+        try check(SceneRouter.scene(for: "com.jetbrains.intellij") == .code, "JetBrains should map to .code")
+        try check(SceneRouter.scene(for: "com.tencent.xinWeChat") == .chat, "WeChat should map to .chat")
+        try check(SceneRouter.scene(for: "com.apple.Notes") == .document, "Notes should map to .document")
+        try check(SceneRouter.scene(for: "com.apple.Safari") == .browser, "Safari should map to .browser")
+        try check(SceneRouter.scene(for: "com.example.Unknown") == .general, "Unknown should map to .general")
+        try check(InputScene.code.suppressEmojiOnNormalInput && InputScene.document.suppressEmojiOnNormalInput,
+                  ".code and .document should suppress emoji on normal input")
+        try check(!InputScene.chat.suppressEmojiOnNormalInput, ".chat should not suppress emoji")
+        try check(InputScene.code.fmHint != nil && InputScene.general.fmHint == nil, "fmHint mismatch")
+        UserPrefs.sceneRoutingEnabled = false
+        try check(SceneRouter.effectiveScene(for: "com.apple.dt.Xcode") == .general,
+                  "effectiveScene should degrade to .general when disabled")
+        UserPrefs.sceneRoutingEnabled = true
+
+        // 8. ContextHotwordStore: 窗口/剪贴板提取、拼音命中、宿主隔离、TTL、PrivacyGuard 与敏感过滤
+        let origWinHot = UserPrefs.windowHotwordsEnabled
+        let origClipHot = UserPrefs.clipboardHotwordsEnabled
+        defer {
+            UserPrefs.windowHotwordsEnabled = origWinHot
+            UserPrefs.clipboardHotwordsEnabled = origClipHot
+            ContextHotwordStore.shared.clear()
+        }
+        UserPrefs.windowHotwordsEnabled = true
+        UserPrefs.clipboardHotwordsEnabled = true
+        ContextHotwordStore.shared.clear()
+
+        let baseTime = Date()
+        ContextHotwordStore.shared.ingest(
+            text: "正在编辑《雾凇拼音》以及 ContextHotwordStore 模块",
+            source: .window,
+            hostBundleID: "com.apple.dt.Xcode",
+            now: baseTime
+        )
+        let cjkFull = ContextHotwordStore.shared.matches(
+            for: "wusongpinyin",
+            hostBundleID: "com.apple.dt.Xcode",
+            limit: 4,
+            scene: .code,
+            now: baseTime
+        )
+        try check(cjkFull.contains(where: { $0.display == "雾凇拼音" }), "window CJK full pinyin match failed: \(cjkFull)")
+        let cjkInitials = ContextHotwordStore.shared.matches(
+            for: "wspy",
+            hostBundleID: "com.apple.dt.Xcode",
+            limit: 4,
+            scene: .code,
+            now: baseTime
+        )
+        try check(cjkInitials.contains(where: { $0.display == "雾凇拼音" }), "window CJK initials match failed: \(cjkInitials)")
+        let codeID = ContextHotwordStore.shared.matches(
+            for: "contexthotword",
+            hostBundleID: "com.apple.dt.Xcode",
+            limit: 4,
+            scene: .code,
+            now: baseTime
+        )
+        try check(codeID.contains(where: { $0.display == "ContextHotwordStore" }), "code identifier prefix match failed: \(codeID)")
+
+        // 宿主隔离：Notes 不应命中 Xcode 的窗口热词
+        let crossHost = ContextHotwordStore.shared.matches(
+            for: "wusongpinyin",
+            hostBundleID: "com.apple.Notes",
+            limit: 4,
+            scene: .document,
+            now: baseTime
+        )
+        try check(crossHost.isEmpty, "window hotwords leaked across hosts: \(crossHost)")
+
+        // TTL 过期校验（窗口 TTL = 600s）
+        let expiredMatches = ContextHotwordStore.shared.matches(
+            for: "wusongpinyin",
+            hostBundleID: "com.apple.dt.Xcode",
+            limit: 4,
+            scene: .code,
+            now: baseTime.addingTimeInterval(601)
+        )
+        try check(expiredMatches.isEmpty, "expired window hotwords should not match")
+
+        // 敏感剪贴板类型与 Token 拦截
+        try check(ContextHotwordStore.isSensitivePasteboardTypes(["org.nspasteboard.ConcealedType"]),
+                  "ConcealedType should be rejected")
+        try check(ContextHotwordStore.isSensitivePasteboardTypes(["org.nspasteboard.TransientType"]),
+                  "TransientType should be rejected")
+        try check(!ContextHotwordStore.isSensitivePasteboardTypes(["public.utf8-plain-text"]),
+                  "plain text pasteboard should be allowed")
+        try check(ContextHotwordStore.looksLikeSecretOrToken("sk-1234567890abcdef123456"), "API key should be rejected")
+        try check(ContextHotwordStore.looksLikeSecretOrToken("ghp_abcdefghijklmnopqrstuvwxyz123456"), "GitHub token should be rejected")
+
+        ContextHotwordStore.shared.ingest(
+            text: "sk-secretkeyvalue1234567890",
+            source: .clipboard,
+            hostBundleID: "com.apple.Notes",
+            now: baseTime
+        )
+        try check(ContextHotwordStore.shared.matches(for: "secretkey", hostBundleID: "com.apple.Notes", limit: 4, scene: .document, now: baseTime).isEmpty,
+                  "secret token should not be ingested from clipboard")
+
+        // PrivacyGuard 安全输入态与黑名单拦截热词
+        PrivacyGuard.isSecureInputProvider = { true }
+        try check(ContextHotwordStore.shared.matches(for: "wusongpinyin", hostBundleID: "com.apple.dt.Xcode", limit: 4, scene: .code, now: baseTime).isEmpty,
+                  "secure input should block hotwords")
+        PrivacyGuard.isSecureInputProvider = { false }
+        ContextHotwordStore.shared.ingest(text: "绝密词条", source: .window, hostBundleID: "com.apple.Terminal", now: baseTime)
+        try check(ContextHotwordStore.shared.matches(for: "juemicitiao", hostBundleID: "com.apple.Terminal", limit: 4, scene: .code, now: baseTime).isEmpty,
+                  "blacklisted terminal should block hotwords")
+
+        // 开关控制
+        UserPrefs.windowHotwordsEnabled = false
+        try check(ContextHotwordStore.shared.matches(for: "wusongpinyin", hostBundleID: "com.apple.dt.Xcode", limit: 4, scene: .code, now: baseTime).isEmpty,
+                  "windowHotwordsEnabled=false should disable window hotwords")
+        UserPrefs.windowHotwordsEnabled = true
+
+        // 9. UpdateChecker: 语义化版本比较
+        try check(UpdateChecker.isNewer("0.3.0", than: "0.2.2"), "0.3.0 should be newer than 0.2.2")
+        try check(UpdateChecker.isNewer("v0.10.0", than: "0.3.0"), "0.10.0 should be newer than 0.3.0")
+        try check(!UpdateChecker.isNewer("v0.3.0", than: "0.3.0"), "v0.3.0 should equal 0.3.0")
+        try check(!UpdateChecker.isNewer("0.2.9", than: "0.3.0"), "0.2.9 should not be newer than 0.3.0")
+
+        print("PASS privacy guard, personal ranking, iCloud sync, names, schema, per-app, scene router, context hotwords, update checker")
     }
 }
