@@ -75,12 +75,21 @@ final class CategoryTrackingControl: NSSegmentedControl {
             ? rect.insetBy(dx: -3, dy: -2) : rect
     }
 
+    private func resetTrackingGlass() {
+        trackingGlass?.removeFromSuperview()
+        trackingGlass = nil
+        dragOrigin = nil
+        selectedSegment = categories.firstIndex(of: committed) ?? 0
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard !usesNativeTabs else { super.mouseDown(with: event); return }
         guard isEnabled, segmentWidth > 0 else { return }
         let point = convert(event.locationInWindow, from: nil)
         guard bounds.contains(point) else { return }
-        let center = (CGFloat(selectedSegment) + 0.5) * segmentWidth
+        if trackingGlass != nil { resetTrackingGlass() }
+        let activeIndex = selectedSegment >= 0 ? selectedSegment : (categories.firstIndex(of: committed) ?? 0)
+        let center = (CGFloat(activeIndex) + 0.5) * segmentWidth
         dragOrigin = abs(point.x - center) < segmentWidth / 2 ? point.x - center : 0
         let glass = NSGlassEffectView(frame: glassFrame(at: center, lifted: false))
         glass.cornerRadius = bounds.height / 2
@@ -123,11 +132,8 @@ final class CategoryTrackingControl: NSSegmentedControl {
     }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil, let trackingGlass {
-            trackingGlass.removeFromSuperview()
-            self.trackingGlass = nil
-            dragOrigin = nil
-            selectedSegment = categories.firstIndex(of: committed) ?? 0
+        if newWindow == nil, trackingGlass != nil {
+            resetTrackingGlass()
         }
         super.viewWillMove(toWindow: newWindow)
     }

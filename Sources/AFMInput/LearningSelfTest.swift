@@ -93,7 +93,111 @@ enum LearningSelfTest {
         let syllables = ["shi", "shi", "jie", "wei"]
         let prefixes = InputController.lookupPrefixCandidates(session: session, syllables: syllables, existing: [], full: "事实结尾", learned: history.prefixChoices(for: syllables))
         try check(prefixes.contains(where: { $0.commit == "史诗" && $0.consumeSyllables == 2 }), "learned phrase disappeared after appending pinyin")
+
+        history.learnPhrase(key: "jintianzhenhao", phrase: "今天真好")
+        history.recordCollocation(prev: "今天", key: "zhen", word: "很")
+        history.flush()
+        let phraseReload = PersonalRanking(fileURL: file)
+        try check(phraseReload.phrase(for: "jintianzhenhao") == "今天真好", "learned phrase did not survive reload")
+        let collocationCandidates = [
+            Candidate(text: "真", rime: nil, isAI: false, extra: nil),
+            Candidate(text: "很", rime: nil, isAI: false, extra: nil)
+        ]
+        let collocated = Candidate.arrange(collocationCandidates, for: "zhen", ranking: phraseReload, prev: "今天", keeping: nil, defaultIndex: 0)
+        try check(collocated.selected == 0 && collocated.items.first?.text == "很", "collocation did not promote and auto-select")
+
+        // 候选栏 leader 提升与异步保焦点回归测试
+        let nihaDisplayed = [
+            RimeKit.RimeCandidate(text: "里哈", comment: nil),
+            RimeKit.RimeCandidate(text: "里", comment: nil),
+            RimeKit.RimeCandidate(text: "力", comment: nil),
+        ]
+        let nihaDecoded = [
+            ExtraSuggestion(display: "你啊", commit: "你啊", consumeSyllables: 0),
+            ExtraSuggestion(display: "你还", commit: "你还", consumeSyllables: 0),
+            ExtraSuggestion(display: "你好", commit: "你好", consumeSyllables: 0),
+        ]
+        let nihaRanking = PersonalRanking(fileURL: directory.appendingPathComponent("niha-ranking.json"))
+        let promoted = InputController.mergeBarCandidates(
+            displayed: nihaDisplayed, rimePage: 0, rimeHighlighted: 0,
+            preedit: "ni ha", ranking: nihaRanking, prev: "",
+            fmText: nil, pageBoosts: [],
+            personalCandidates: [], decodedCandidates: nihaDecoded,
+            extraCandidates: nihaDecoded, prefixCandidates: [],
+            previous: nil, preserveFocus: false, hideEmoji: false,
+            shouldLead: { cand, head in cand == "你啊" && head == "里哈" }
+        )
+        try check(promoted.items.prefix(2).map(\.text) == ["你啊", "里哈"] && promoted.selected == 0,
+                  "promoted decoded leader did not focus index 0: \(promoted.items.map(\.text)) sel=\(promoted.selected)")
+
+        let prefixYou = ExtraSuggestion(display: "你", commit: "你", consumeSyllables: 1)
+        let afterAsyncPrefix = InputController.mergeBarCandidates(
+            displayed: nihaDisplayed, rimePage: 0, rimeHighlighted: 0,
+            preedit: "ni ha", ranking: nihaRanking, prev: "",
+            fmText: nil, pageBoosts: [],
+            personalCandidates: [], decodedCandidates: nihaDecoded,
+            extraCandidates: nihaDecoded + [prefixYou], prefixCandidates: [prefixYou],
+            previous: promoted.items[0], preserveFocus: true, hideEmoji: false,
+            shouldLead: { cand, head in cand == "你啊" && head == "里哈" }
+        )
+        try check(afterAsyncPrefix.items.prefix(2).map(\.text) == ["你啊", "里哈"] && afterAsyncPrefix.selected == 0,
+                  "async keepingFocus swapped #1/#2 or moved selection: \(afterAsyncPrefix.items.map(\.text)) sel=\(afterAsyncPrefix.selected)")
+
+        let manualSecond = InputController.mergeBarCandidates(
+            displayed: nihaDisplayed, rimePage: 0, rimeHighlighted: 0,
+            preedit: "ni ha", ranking: nihaRanking, prev: "",
+            fmText: nil, pageBoosts: [],
+            personalCandidates: [], decodedCandidates: nihaDecoded,
+            extraCandidates: nihaDecoded + [prefixYou], prefixCandidates: [prefixYou],
+            previous: afterAsyncPrefix.items[1], preserveFocus: true, hideEmoji: false,
+            shouldLead: { cand, head in cand == "你啊" && head == "里哈" }
+        )
+        try check(manualSecond.items.prefix(2).map(\.text) == ["你啊", "里哈"]
+                  && manualSecond.selected == 1
+                  && manualSecond.items[manualSecond.selected].text == "里哈",
+                  "manual selection was not preserved without swapping #1/#2: \(manualSecond.items.map(\.text)) sel=\(manualSecond.selected)")
+
+        let ssDisplayed = [
+            RimeKit.RimeCandidate(text: "事实", comment: nil),
+            RimeKit.RimeCandidate(text: "实施", comment: nil),
+        ]
+        let ssBoosts = [
+            RimeEngine.FlatCandidate(text: "实时", page: 1, indexInPage: 0),
+            RimeEngine.FlatCandidate(text: "师生", page: 1, indexInPage: 1),
+        ]
+        let ssPersonal = [ExtraSuggestion(display: "手势", commit: "手势", consumeSyllables: 0)]
+        let ssFirst = InputController.mergeBarCandidates(
+            displayed: ssDisplayed, rimePage: 0, rimeHighlighted: 0,
+            preedit: "s s", ranking: nihaRanking, prev: "",
+            fmText: nil, pageBoosts: ssBoosts,
+            personalCandidates: ssPersonal, decodedCandidates: [],
+            extraCandidates: ssPersonal, prefixCandidates: [],
+            previous: nil, preserveFocus: false, hideEmoji: true,
+            shouldLead: { _, _ in false }
+        )
+        try check(ssFirst.items.first?.text == "手势" && ssFirst.selected == 0,
+                  "personal leader + pageBoosts did not focus index 0: \(ssFirst.items.map(\.text)) sel=\(ssFirst.selected)")
+        let ssSecond = InputController.mergeBarCandidates(
+            displayed: ssDisplayed, rimePage: 0, rimeHighlighted: 0,
+            preedit: "s s", ranking: nihaRanking, prev: "",
+            fmText: nil, pageBoosts: ssBoosts,
+            personalCandidates: ssPersonal, decodedCandidates: [],
+            extraCandidates: ssPersonal, prefixCandidates: [],
+            previous: ssFirst.items[0], preserveFocus: true, hideEmoji: true,
+            shouldLead: { _, _ in false }
+        )
+        try check(ssSecond.items.first?.text == "手势" && ssSecond.selected == 0,
+                  "personal leader + pageBoosts shifted on keepingFocus: \(ssSecond.items.map(\.text)) sel=\(ssSecond.selected)")
+
+        nihaRanking.recordRejection(input: "niha", candidate: "你啊")
+        let rejectedArrange = Candidate.arrange([
+            Candidate(text: "你啊", rime: nil, isAI: false, extra: nil),
+            Candidate(text: "里哈", rime: nil, isAI: false, extra: nil),
+        ], for: "niha", ranking: nihaRanking, prev: "", keeping: nil, defaultIndex: 0)
+        try check(rejectedArrange.items.first?.text == "里哈" && rejectedArrange.selected == 0,
+                  "rejected default candidate was still followed: \(rejectedArrange.items.map(\.text)) sel=\(rejectedArrange.selected)")
+
         print("PASS 分段只学 duo，保留 dadiandongxi；shi shi 后追加 jie wei 仍能选「史诗」")
-        print("PASS 旧记录迁移、改选覆盖、重新载入、网格、异步焦点、失效页位")
+        print("PASS 旧记录迁移、改选覆盖、重新载入、网格、异步焦点、失效页位、词组学习、搭配记忆")
     }
 }

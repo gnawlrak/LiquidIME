@@ -16,7 +16,7 @@ struct ExtraSuggestion: Equatable {
 /// （拼音、模糊音、整句、标点、翻页、强制上屏、用户词频），本类只做：
 ///   1. 事件 → Rime 键码（含 Shift 符号 / Caps / 修饰键释放）
 ///   2. Rime 上下文 → 宿主内联预编辑 + Liquid 候选窗
-///   3. AFM3 原位标记推荐，不改变候选顺序或焦点
+///   3. AFM3 推荐：已有候选原位标记 sparkle 徽标（不改顺序与焦点），新预测长句插第 2 位由 commitFMSentence 上屏
 @objc(InputController)
 final class InputController: IMKInputController {
     // MARK: - 共享 UI / 伴随面板状态
@@ -37,6 +37,53 @@ final class InputController: IMKInputController {
                 previous.cancelCandidateRequests()
             }
         }
+    }
+
+    static var capsLockSwitchesInputSource: () -> Bool = {
+        (CFPreferencesCopyAppValue("TISRomanSwitchState" as CFString, kCFPreferencesAnyApplication) as? NSNumber)?.boolValue ?? false
+    }
+
+    static func currentInputSourceID() -> String? {
+        guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let idRef = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return nil }
+        return Unmanaged<CFString>.fromOpaque(idRef).takeUnretainedValue() as String
+    }
+
+    static func finalizeStrandedComposition() {
+        guard let controller = activeController else { return }
+        DebugLog.log("输入源切离兜底提交 preedit='\(controller.preedit)' composing=\(controller.composing)")
+        controller.deactivateServer(controller.client)
+    }
+
+    private final class InputSourceObserver: NSObject {
+        @objc func handleInputSourceChanged(_: Notification) {
+            DispatchQueue.main.async {
+                let prefix = Bundle.main.bundleIdentifier ?? "com.gnawlrak.inputmethod.liquid"
+                if let current = InputController.currentInputSourceID(), !current.hasPrefix(prefix) {
+                    InputController.finalizeStrandedComposition()
+                }
+            }
+        }
+    }
+
+    private static var inputSourceObserver: InputSourceObserver?
+
+    static func startObservingInputSourceChanges() {
+        guard inputSourceObserver == nil else { return }
+        let observer = InputSourceObserver()
+        inputSourceObserver = observer
+        DistributedNotificationCenter.default().addObserver(
+            observer,
+            selector: #selector(InputSourceObserver.handleInputSourceChanged(_:)),
+            name: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+            object: nil,
+            suspensionBehavior: .deliverImmediately)
+    }
+
+    static func stopObservingInputSourceChanges() {
+        guard let observer = inputSourceObserver else { return }
+        DistributedNotificationCenter.default().removeObserver(observer)
+        inputSourceObserver = nil
     }
 
     private var ownsKeyboardInput: Bool { Self.activeController === self && client != nil }
@@ -80,6 +127,7 @@ final class InputController: IMKInputController {
     private var rimeHighlighted = 0
     private var rimePage = 0
     private var rimeLastPage = true
+    private var rimeHighlightedText: String?
 
     struct BarCandidate {
         let text: String
@@ -97,15 +145,119 @@ final class InputController: IMKInputController {
                 ordered.firstIndex { $0.text == item.text && $0.extra == item.extra } ?? ordered.firstIndex { $0.text == item.text }
             }
             if let previous, let index = position(of: previous) { return (ordered, index) }
-            if let text = ordered.first?.learningText, ranking.score(input: key, candidate: text) > 0 { return (ordered, 0) }
-            if items.indices.contains(defaultIndex), let index = position(of: items[defaultIndex]) { return (ordered, index) }
+            if let text = ordered.first?.learningText, ranking.score(input: key, candidate: text, prev: prev) > 0 { return (ordered, 0) }
+            if items.indices.contains(defaultIndex),
+               items[defaultIndex].learningText.map({ ranking.score(input: key, candidate: $0, prev: prev) >= 0 }) ?? true,
+               let index = position(of: items[defaultIndex]) { return (ordered, index) }
             return (ordered, 0)
         }
+    }
+
+    static func mergeBarCandidates(
+        displayed: [RimeKit.RimeCandidate],
+        rimePage: Int,
+        rimeHighlighted: Int,
+        preedit: String,
+        ranking: PersonalRanking,
+        prev: String,
+        fmText: String?,
+        pageBoosts: [RimeEngine.FlatCandidate],
+        personalCandidates: [ExtraSuggestion],
+        decodedCandidates: [ExtraSuggestion],
+        extraCandidates: [ExtraSuggestion],
+        prefixCandidates: [ExtraSuggestion],
+        previous: BarCandidate?,
+        preserveFocus: Bool,
+        hideEmoji: Bool,
+        shouldLead: (String, String?) -> Bool = PinyinDecoder.shared.shouldLead(_:over:)
+    ) -> (items: [BarCandidate], selected: Int) {
+        let partialCommits = Set(prefixCandidates.map(\.commit))
+        let key = PersonalRanking.pendingPinyin(preedit)
+        let preferred = ranking.lastChoice(for: key)
+        let rime = displayed.enumerated().compactMap { index, candidate -> BarCandidate? in
+            guard !partialCommits.contains(candidate.text) else { return nil }
+            guard candidate.text == preferred || !(hideEmoji && CharMetaStore.shared.isEmoji(candidate.text)) else { return nil }
+            let source = RimeEngine.FlatCandidate(text: candidate.text, page: rimePage, indexInPage: index)
+            return BarCandidate(text: candidate.text, rime: source, isAI: false, extra: nil)
+        }
+        var merged = rime
+        // 个人词组:分段选拼过的短语,同键打全拼时补进候选(score=100 经 arrange 置顶直出)
+        if let phrase = ranking.phrase(for: key),
+           !phrase.isEmpty, !partialCommits.contains(phrase),
+           !rime.contains(where: { $0.text == phrase }) {
+            merged.append(BarCandidate(text: phrase, rime: nil, isAI: false, extra: nil))
+        }
+        var aiInserted = 0
+        // LLM 整句预测:已有候选原位标记 ✦(不改顺序),新长句插到首选之后(不顶掉 Rime 首选)
+        if let fm = fmText, !fm.isEmpty {
+            if let index = merged.firstIndex(where: { $0.text == fm }) {
+                merged[index].isAI = true
+            } else if !partialCommits.contains(fm) {
+                merged.insert(BarCandidate(text: fm, rime: nil, isAI: true, extra: nil),
+                              at: min(1, merged.count))
+                aiInserted = 1
+            }
+        }
+        var boostCount = 0
+        if !pageBoosts.isEmpty {
+            let existing = Set(merged.map(\.text))
+            let boosts = pageBoosts.compactMap { source -> BarCandidate? in
+                guard !existing.contains(source.text), !partialCommits.contains(source.text) else { return nil }
+                return BarCandidate(text: source.text, rime: source, isAI: false, extra: nil)
+            }
+            if !boosts.isEmpty {
+                merged.insert(contentsOf: boosts, at: 0)
+                boostCount = boosts.count
+            }
+        }
+        var promotedLeader = false
+        if !extraCandidates.isEmpty, !rime.isEmpty {
+            let existing = Set(merged.map(\.text))
+            var extras = extraCandidates.compactMap { suggestion -> BarCandidate? in
+                guard !existing.contains(suggestion.display) else { return nil }
+                return BarCandidate(text: suggestion.display, rime: nil,
+                                    isAI: false, extra: suggestion)
+            }
+            let personal = personalCandidates.first { suggestion in
+                extras.contains { $0.text == suggestion.display }
+            }
+            let decoded = decodedCandidates.first { suggestion in
+                extras.contains { $0.text == suggestion.display }
+            }
+            let leaderText: String? = personal?.display
+                ?? decoded.flatMap { suggestion in
+                    shouldLead(suggestion.display, merged.first?.text) ? suggestion.display : nil
+                }
+            if let leaderText,
+               let index = extras.firstIndex(where: { $0.text == leaderText }) {
+                let leader = extras.remove(at: index)
+                merged.insert(leader, at: 0)
+                promotedLeader = true
+            }
+            if !extras.isEmpty {
+                merged.insert(contentsOf: extras,
+                              at: min(1 + aiInserted + boostCount + (promotedLeader ? 1 : 0), merged.count))
+            }
+        }
+        let defaultIndex: Int
+        if boostCount > 0 || promotedLeader {
+            defaultIndex = 0
+        } else {
+            defaultIndex = merged.firstIndex(where: { $0.rime?.page == rimePage && $0.rime?.indexInPage == rimeHighlighted }) ?? 0
+        }
+        return BarCandidate.arrange(merged, for: key, ranking: ranking, prev: prev,
+                                    keeping: preserveFocus ? previous : nil, defaultIndex: defaultIndex)
     }
     private var barCandidates: [BarCandidate] = []
     private var barSelection = 0
     private var barSelectionManual = false
     private var mixedCandidates: [ExtraSuggestion] = []
+    private var decodedCandidates: [ExtraSuggestion] = []
+    private var personalCandidates: [ExtraSuggestion] = []
+    private var decodeTask: Task<Void, Never>?
+    private var decodePreedit = ""
+    private var feedback: (input: String, text: String, count: Int, deadline: TimeInterval)?
+    private var learningClient = ""
     private var prefixCandidates: [ExtraSuggestion] = []
     private var poolPreedit = ""
     private var candidatePool: [RimeEngine.FlatCandidate] = []
@@ -114,7 +266,7 @@ final class InputController: IMKInputController {
     private var suffixTask: Task<Void, Never>?
     private var extraCandidates: [ExtraSuggestion] {
         var seen = Set<String>()
-        return Array((mixedCandidates + prefixCandidates)
+        return Array((personalCandidates + mixedCandidates + decodedCandidates + prefixCandidates)
             .filter { seen.insert($0.display).inserted }
             .prefix(6))
     }
@@ -167,6 +319,7 @@ final class InputController: IMKInputController {
     override init!(server: IMKServer!, delegate: Any!, client: Any!) {
         self.client = client as? IMKTextInput
         super.init(server: server, delegate: delegate, client: client)
+        DispatchQueue.global(qos: .utility).async { PinyinDecoder.shared.warmup() }
         Self.lastActive = self
         dropletModel.onDrop = { [weak self] fraction in
             guard let self else { return }
@@ -190,11 +343,18 @@ final class InputController: IMKInputController {
         }
     }
 
+    private static func anchorClientID(for client: IMKTextInput?) -> String {
+        client?.uniqueClientIdentifierString() ?? client?.bundleIdentifier() ?? "?"
+    }
+
     override func activateServer(_ sender: Any!) {
         if namePeekMode { exitNamePeek(restore: false) }
         if nameMode { endNameMode() }
         client = sender as? IMKTextInput
-        candidateWindow.setAnchorClient(client?.uniqueClientIdentifierString() ?? client?.bundleIdentifier() ?? "?")
+        feedback = nil
+        lastCommittedToken = ""
+        bindLearningClient(client)
+        candidateWindow.setAnchorClient(Self.anchorClientID(for: client))
         Self.lastActive = self
         AccentStore.shared.update(bundleIdentifier: client?.bundleIdentifier())
         RimeEngine.shared.prepare()
@@ -214,6 +374,10 @@ final class InputController: IMKInputController {
     }
 
     override func deactivateServer(_ sender: Any!) {
+        feedback = nil
+        decodeTask?.cancel()
+        decodePreedit = ""
+        DebugLog.log("deactivateServer preedit='\(preedit)' composing=\(composing)")
         pendingKeys.removeAll()
         pendingTimer?.invalidate()
         pendingTimer = nil
@@ -241,6 +405,7 @@ final class InputController: IMKInputController {
         if let sender = sender as? IMKTextInput {
             client = sender
         }
+        DebugLog.log("commitComposition 调入 composing=\(composing) preedit='\(preedit)'")
         if namePeekMode { exitNamePeek(restore: false) }
         if nameMode {
             endNameMode()
@@ -251,10 +416,12 @@ final class InputController: IMKInputController {
             return
         }
         guard session != 0, let input = RimeEngine.shared.getInput(session), !input.isEmpty else {
+            DebugLog.log("commitComposition 空组词,仅清预编辑")
             clearMarkedText()
             resetComposition()
             return
         }
+        DebugLog.log("commitComposition 提交原文 '\(input)'(宿主强制)")
         insertText(input)
         RimeEngine.shared.clear(session)
         clearMarkedText()
@@ -279,7 +446,7 @@ final class InputController: IMKInputController {
             title: "gbrain 人名：\(GbrianSync.shared.nameCount) 个 · 点击刷新",
             action: #selector(refreshGbrianNames(_:)), keyEquivalent: "")
         gbrain.target = self
-        if GbrianSync.isEnabled { menu.addItem(gbrain) }
+        menu.addItem(gbrain)
         let cloud = NSMenuItem(
             title: "云端模型设置…",
             action: #selector(openCloudSettings(_:)), keyEquivalent: "")
@@ -289,7 +456,7 @@ final class InputController: IMKInputController {
             title: "人名推荐：输入中按 ⌥N 预览，再按恢复",
             action: nil, keyEquivalent: "")
         namePeekHint.isEnabled = false
-        if GbrianSync.isEnabled { menu.addItem(namePeekHint) }
+        menu.addItem(namePeekHint)
         let nameHint = NSMenuItem(
             title: "人名输入：无输入时 ⌥N，Esc 退出",
             action: nil, keyEquivalent: "")
@@ -308,13 +475,13 @@ final class InputController: IMKInputController {
 
     @objc func openUserDirectory(_ sender: Any?) {
         let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/LiquidIME/Rime", isDirectory: true)
+            .appendingPathComponent("Library/Application Support/Liquid/Rime", isDirectory: true)
         NSWorkspace.shared.open(url)
     }
 
     @objc func openLogs(_ sender: Any?) {
         let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/LiquidIME", isDirectory: true)
+            .appendingPathComponent("Library/Logs/Liquid", isDirectory: true)
         NSWorkspace.shared.open(url)
     }
 
@@ -329,8 +496,20 @@ final class InputController: IMKInputController {
         guard let event, event.type == .keyDown || event.type == .flagsChanged,
               let inputClient = sender as? IMKTextInput else { return false }
         client = inputClient
+        bindLearningClient(inputClient)
+        if event.type == .keyDown, var recent = feedback {
+            feedback = nil
+            if !composing, event.keyCode == 51, ProcessInfo.processInfo.systemUptime < recent.deadline,
+               event.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty {
+                recent.count -= 1
+                if recent.count == 0 {
+                    PersonalRanking.shared.recordRejection(input: recent.input, candidate: recent.text)
+                    lastCommittedToken = ""
+                } else { feedback = recent }
+            }
+        }
         Self.activeController = self
-        candidateWindow.setAnchorClient(inputClient.uniqueClientIdentifierString() ?? inputClient.bundleIdentifier() ?? "?")
+        candidateWindow.setAnchorClient(Self.anchorClientID(for: inputClient))
         suffixTask?.cancel()
         // 词组轨迹守卫:组词中退格(BackSpace revert / Ctrl+BackSpace back_syllable)意味着
         // 选择历史被回退,轨迹与屏幕状态不再一致 → 作废,防学到偏差短语
@@ -389,7 +568,13 @@ final class InputController: IMKInputController {
             return handleFlagsChanged(event, modifiers: modifiers)
         case .keyDown:
             if modifiers.contains(.command) { return false }
-            if GbrianSync.isEnabled, modifiers.contains(.option),
+            if Self.capsLockSwitchesInputSource(),
+               !composing, preedit.isEmpty, !expanded, !nameMode, !namePeekMode, !symbolMode,
+               modifiers.contains(.capsLock),
+               !modifiers.contains(.control), !modifiers.contains(.option) {
+                return false
+            }
+            if modifiers.contains(.option),
                event.keyCode == 45, !event.isARepeat {
                 if composing, !preedit.isEmpty {
                     beginNamePeek()
@@ -430,10 +615,19 @@ final class InputController: IMKInputController {
         let rimeKeycode = SquirrelKeycode.osxKeycodeToRime(
             keycode: keyCode, keychar: nil, shift: false, caps: false)
 
+        var forwardedCapsLock = false
         if changes.contains(.capsLock) {
-            // Rime 期望在 lock mask 变化前看到 XK_Caps_Lock
-            rimeModifiers ^= kLockMask.rawValue
-            _ = processKey(rimeKeycode, modifiers: rimeModifiers)
+            if Self.capsLockSwitchesInputSource() {
+                DebugLog.log("flagsChanged 忽略 CapsLock(系统切换输入源) composing=\(composing) preedit='\(preedit)'")
+            } else {
+                if composing || (session != 0 && !(RimeEngine.shared.getInput(session) ?? "").isEmpty) {
+                    commitComposition(client)
+                }
+                // Rime 期望在 lock mask 变化前看到 XK_Caps_Lock
+                rimeModifiers ^= kLockMask.rawValue
+                _ = processKey(rimeKeycode, modifiers: rimeModifiers)
+                forwardedCapsLock = true
+            }
         }
 
         // 先处理释放：部分修饰键释放在下一次 keyDown 才到
@@ -450,7 +644,9 @@ final class InputController: IMKInputController {
         }
 
         lastModifiers = modifiers
-        refreshFromRime()
+        if forwardedCapsLock || !buffer.isEmpty {
+            refreshFromRime()
+        }
         return false
     }
 
@@ -1544,73 +1740,77 @@ final class InputController: IMKInputController {
     private func rebuildBarCandidates(keepingFocus: Bool = false) {
         let previous = barCandidates.indices.contains(barSelection)
             ? barCandidates[barSelection] : nil
-        let partialCommits = Set(prefixCandidates.map(\.commit))
-        let hideEmoji = isShortInput(preedit)
-        let key = PersonalRanking.pendingPinyin(preedit)
-        let ranking = PersonalRanking.shared
-        let preferred = ranking.lastChoice(for: key)
-        let rime = displayed.enumerated().compactMap { index, candidate -> BarCandidate? in
-            guard !partialCommits.contains(candidate.text) else { return nil }
-            guard candidate.text == preferred || !(hideEmoji && CharMetaStore.shared.isEmoji(candidate.text)) else { return nil }
-            let source = RimeEngine.FlatCandidate(text: candidate.text, page: rimePage, indexInPage: index)
-            return BarCandidate(text: candidate.text, rime: source, isAI: false, extra: nil)
-        }
-        var merged = rime
-        // 个人词组:分段选拼过的短语,同键打全拼时补进候选(score=100 经 arrange 置顶直出)
-        if let phrase = PersonalRanking.shared.phrase(for: PersonalRanking.pendingPinyin(preedit)),
-           !phrase.isEmpty, !partialCommits.contains(phrase),
-           !rime.contains(where: { $0.text == phrase }) {
-            merged.append(BarCandidate(text: phrase, rime: nil, isAI: false, extra: nil))
-        }
-        var aiCount = 0
-        // LLM 整句预测:插到首选之后(不顶掉 Rime 首选);同文候选则标记 ✦ 并移到第 2 位
-        if let fm = fmText, !fm.isEmpty {
-            if let index = merged.firstIndex(where: { $0.text == fm }) {
-                var item = merged.remove(at: index)
-                item.isAI = true
-                merged.insert(item, at: min(1, merged.count))
-                aiCount = 1
-            } else if !partialCommits.contains(fm) {
-                merged.insert(BarCandidate(text: fm, rime: nil, isAI: true, extra: nil),
-                              at: min(1, merged.count))
-                aiCount = 1
+        var merged: [BarCandidate] = []
+        var mergedSelection = 0
+        (merged, mergedSelection) = Self.mergeBarCandidates(
+            displayed: displayed,
+            rimePage: rimePage,
+            rimeHighlighted: rimeHighlighted,
+            preedit: preedit,
+            ranking: .shared,
+            prev: lastCommittedToken,
+            fmText: fmText,
+            pageBoosts: pageBoosts,
+            personalCandidates: personalCandidates,
+            decodedCandidates: decodedCandidates,
+            extraCandidates: extraCandidates,
+            prefixCandidates: prefixCandidates,
+            previous: previous,
+            preserveFocus: barSelectionManual || keepingFocus,
+            hideEmoji: isShortInput(preedit)
+        )
+        // 人名直达/混拼联想(gbrain,⌥N 同源):三档——
+        //   首字母精确(900,如 zs:不可能是真词)→ 置顶;
+        //   全拼精确(1000,如 diyiwei:与真词同码,曾抢「第一位」的首选)→ 让位首选插第 2;
+        //   混拼(600-899,如 zhangs)→ 追加尾部。
+        // consumeSyllables=0 整段上屏。只在纯拼音、手动选词未锁定时注入
+        if Self.isPurePinyin(preedit), !barSelectionManual {
+            let present = Set(merged.map(\.text))
+            let (exact, mixed) = GbrianSync.shared.nameMatchesForTyping(for: preedit)
+            func nameBar(_ m: GbrianNameMatch) -> BarCandidate {
+                BarCandidate(text: m.display, rime: nil, isAI: false,
+                             extra: ExtraSuggestion(display: m.display, commit: m.display, consumeSyllables: 0))
             }
-        }
-        var boostCount = 0
-        if !pageBoosts.isEmpty {
-            let existing = Set(merged.map(\.text))
-            let boosts = pageBoosts.compactMap { source -> BarCandidate? in
-                guard !existing.contains(source.text), !partialCommits.contains(source.text) else { return nil }
-                return BarCandidate(text: source.text, rime: source, isAI: false, extra: nil)
+            let initialsTop = exact
+                .filter { $0.score == 900 && !present.contains($0.display) }
+                .map(nameBar)
+            let fullSecond = exact
+                .filter { $0.score == 1000 && !present.contains($0.display) }
+                .map(nameBar)
+            let claimed = Set(merged.map(\.text))
+                .union(Set(initialsTop.map(\.text)))
+                .union(Set(fullSecond.map(\.text)))
+            let mixedItems = mixed
+                .filter { !claimed.contains($0.display) }
+                .map(nameBar)
+            if !fullSecond.isEmpty {
+                merged.insert(contentsOf: fullSecond, at: min(1, merged.count))
             }
-            if !boosts.isEmpty {
-                merged.insert(contentsOf: boosts, at: aiCount)
-                boostCount = boosts.count
+            if !initialsTop.isEmpty {
+                merged = initialsTop + merged
             }
+            merged += mixedItems
         }
-        if !extraCandidates.isEmpty, !rime.isEmpty {
-            let existing = Set(merged.map(\.text))
-            let extras = extraCandidates.compactMap { suggestion -> BarCandidate? in
-                guard !existing.contains(suggestion.display) else { return nil }
-                return BarCandidate(text: suggestion.display, rime: nil,
-                                    isAI: false, extra: suggestion)
-            }
-            merged.insert(contentsOf: extras,
-                          at: min(1 + aiCount + boostCount, merged.count))
+        barCandidates = merged
+        barSelection = min(mergedSelection, max(0, merged.count - 1))
+    }
+
+    private func bindLearningClient(_ client: IMKTextInput?) {
+        let identifier = Self.anchorClientID(for: client)
+        if identifier != learningClient {
+            feedback = nil
+            lastCommittedToken = ""
+            learningClient = identifier
         }
-        let defaultIndex: Int
-        if boostCount > 0 {
-            defaultIndex = aiCount
-        } else {
-            defaultIndex = merged.firstIndex(where: { $0.rime?.page == rimePage && $0.rime?.indexInPage == rimeHighlighted }) ?? 0
-        }
-        (barCandidates, barSelection) = BarCandidate.arrange(merged, for: key, ranking: ranking, prev: lastCommittedToken,
-            keeping: barSelectionManual || keepingFocus ? previous : nil, defaultIndex: defaultIndex)
+        PersonalRanking.shared.setHost(client?.bundleIdentifier())
     }
 
     private func recordSelection(_ text: String, input: String, explicit: Bool) {
         guard !input.isEmpty else { return }
         PersonalRanking.shared.record(input: input, candidate: text, explicit: explicit)
+        if text.count <= 12 {
+            feedback = (input, text, text.count, ProcessInfo.processInfo.systemUptime + 2)
+        }
         PersonalRanking.shared.recordCollocation(prev: lastCommittedToken, key: input, word: text)
         GbrianSync.shared.recordSelection(input: input, candidate: text)
     }
@@ -1630,8 +1830,7 @@ final class InputController: IMKInputController {
 
     private func isShortInput(_ preedit: String) -> Bool {
         guard Self.isPurePinyin(preedit) else { return false }
-        let letters = preedit.filter { $0.isLetter }
-        return letters.count >= 2 && letters.count <= 6
+        return PinyinIntent(preedit).needsPool
     }
 
     private static func isPurePinyin(_ preedit: String) -> Bool {
@@ -1701,6 +1900,22 @@ final class InputController: IMKInputController {
 
     private func processKey(_ keycode: UInt32, modifiers: UInt32) -> Bool {
         guard session != 0 else { return false }
+        if keycode == 32, barSelectionManual, let selected = barCandidates.indices.contains(selectedBarIndex())
+            ? barCandidates[selectedBarIndex()] : nil, let source = selected.rime {
+            let step = RimeEngine.shared.selectAt(
+                session, page: source.page, indexInPage: source.indexInPage,
+                currentPage: currentPageForSelection(), expectedText: source.text)
+            if step.handled {
+                if let commit = step.commit, !commit.isEmpty {
+                    insertText(commit)
+                    clearMarkedText()
+                    resetComposition()
+                } else if let snap = step.snapshot {
+                    apply(snap)
+                }
+                return true
+            }
+        }
         let step = RimeEngine.shared.step(session, keyCode: Int32(keycode), mask: Int32(modifiers))
         if let commit = step.commit, !commit.isEmpty {
             insertText(commit)
@@ -1755,9 +1970,24 @@ final class InputController: IMKInputController {
         asciiMode = snap.isAsciiMode
         displayed = snap.candidates
         rimeHighlighted = snap.highlighted
+        rimeHighlightedText = snap.candidates.indices.contains(snap.highlighted)
+            ? snap.candidates[snap.highlighted].text
+            : nil
         rimePage = snap.page
         rimeLastPage = snap.isLastPage
         refreshPageBoosts(snap)
+        if snap.page == 0, Self.isPurePinyin(snap.preedit), caretIsAtEnd {
+            let key = PersonalRanking.pendingPinyin(snap.preedit)
+            personalCandidates = PersonalRanking.shared.suggestions(for: key, limit: 3).map {
+                ExtraSuggestion(display: $0, commit: $0, consumeSyllables: 0)
+            }
+            if allowFM { scheduleDecoder(snap, input: key) }
+        } else {
+            decodeTask?.cancel()
+            decodePreedit = ""
+            decodedCandidates = []
+            personalCandidates = []
+        }
         rebuildBarCandidates()
         scheduleExtraCandidates(snap)
         if pageChanged && expanded {
@@ -1835,10 +2065,12 @@ final class InputController: IMKInputController {
     }
 
     private func clearMarkedText() {
+        let hadMarkedText = !lastMarkedText.isEmpty
         lastMarkedText = ""
         lastMarkedCaret = -1
         lastMarkedSelStart = -1
         lastMarkedSelEnd = -1
+        guard hadMarkedText else { return }
         client?.setMarkedText(
             NSAttributedString(),
             selectionRange: NSRange(location: 0, length: 0),
@@ -1959,6 +2191,10 @@ final class InputController: IMKInputController {
     }
 
     private func cancelCandidateRequests() {
+        decodeTask?.cancel()
+        decodePreedit = ""
+        decodedCandidates = []
+        personalCandidates = []
         suffixTask?.cancel()
         suffixPreedit = ""
         fmTask?.cancel()
@@ -2004,6 +2240,8 @@ final class InputController: IMKInputController {
         let candidate = gridFlat[index]
         if let extra = candidate.extra {
             commitExtraSuggestion(extra, explicit: explicit)
+        } else if candidate.page < 0 {
+            commitFMSentence(candidate.commitText ?? candidate.text, explicit: explicit)
         } else {
             selectRimeCandidate(.init(text: candidate.text, page: candidate.page, indexInPage: candidate.indexInPage), explicit: explicit)
         }
@@ -2092,14 +2330,25 @@ final class InputController: IMKInputController {
             if !partialCommits.isEmpty {
                 entries.removeAll { $0.commitText == nil && partialCommits.contains($0.text) }
             }
-        }
-        if gridCategory == .frequency,
-           let fm = fmText,
-           !fm.isEmpty,
-           let index = entries.firstIndex(where: { $0.text == fm }) {
-            var item = entries.remove(at: index)
-            item.isAI = true
-            entries.insert(item, at: 0)
+            if let phrase = PersonalRanking.shared.phrase(for: PersonalRanking.pendingPinyin(preedit)),
+               !phrase.isEmpty, !partialCommits.contains(phrase),
+               !entries.contains(where: { $0.text == phrase }) {
+                entries.append(GridEntry(
+                    text: phrase, page: -1, indexInPage: -2,
+                    strokes: nil, radicalNumber: nil, decomp: nil, radical: nil,
+                    isEmoji: false, commitText: phrase))
+            }
+            if let fm = fmText, !fm.isEmpty {
+                if let index = entries.firstIndex(where: { $0.text == fm }) {
+                    entries[index].isAI = true
+                } else if !partialCommits.contains(fm) {
+                    entries.insert(GridEntry(
+                        text: fm, page: -1, indexInPage: -1,
+                        strokes: nil, radicalNumber: nil, decomp: nil, radical: nil,
+                        isEmoji: false, commitText: fm, isAI: true),
+                        at: min(1, entries.count))
+                }
+            }
         }
         if gridCategory == .frequency {
             var existing = Set(entries.map(\.text))
@@ -2117,6 +2366,22 @@ final class InputController: IMKInputController {
             entries = PersonalRanking.shared.ordered(entries, for: PersonalRanking.pendingPinyin(preedit), prev: lastCommittedToken) {
                 ($0.extra?.consumeSyllables ?? 0) == 0 ? $0.text : nil
             }
+            // 网格首行顺序 = 候选条顺序:条与网格是两条独立组装管线(偏好提升/前缀补全/✦整句
+            // 的插入位置各不相同),不对齐就会出现"条里第 1、展开变第 2"的索引跳变。
+            // 首行直接由 barCandidates 映射(commitText 仅在无 Rime 源时设置,保证 gridID 与
+            // 条的 targetID 对得上),首行未覆盖的条目按排序结果跟在后面
+            let barEntries: [GridEntry] = barCandidates.map { b in
+                GridEntry(
+                    text: b.text,
+                    page: b.rime?.page ?? -1,
+                    indexInPage: b.rime?.indexInPage ?? -1,
+                    strokes: nil, radicalNumber: nil, decomp: nil, radical: nil,
+                    isEmoji: false,
+                    commitText: b.rime == nil ? (b.extra?.commit ?? b.text) : nil,
+                    extra: b.extra, isAI: b.isAI)
+            }
+            let barTexts = Set(barEntries.map(\.text))
+            entries = barEntries + entries.filter { !barTexts.contains($0.text) }
         }
         gridFlat = entries
         if let targetID, let pos = entries.firstIndex(where: { gridID($0) == targetID }) {
@@ -2174,6 +2439,7 @@ final class InputController: IMKInputController {
             return
         }
         guard consume > 0, consume < syllables.count, session != 0, caretIsAtEnd else { return }
+        learningSegments = []
         let remaining = syllables.dropFirst(consume).joined()
         recordSelection(suggestion.commit, input: PersonalRanking.consumedInput(before: preedit, remaining: remaining), explicit: explicit)
         RimeEngine.shared.clear(session)
@@ -2276,6 +2542,7 @@ final class InputController: IMKInputController {
         pageBoosts = []
         cancelCandidateRequests()
         fmText = nil
+        learningSegments = []
         dropletModel.reset()
         hideCandidates()
     }
@@ -2306,6 +2573,31 @@ final class InputController: IMKInputController {
     }
 
     // MARK: - AFM3 重排（只提示，不抢焦点）
+
+    private func scheduleDecoder(_ snap: RimeSnapshot, input: String) {
+        guard input.count >= 3, !snap.preedit.contains("'"), !snap.candidates.isEmpty else { return }
+        guard decodePreedit != snap.preedit else { return }
+        decodePreedit = snap.preedit
+        decodeTask?.cancel()
+        let context = lastCommittedToken
+        let known = snap.candidates.map(\.text)
+        let terms = PersonalRanking.shared.englishTerms
+        decodeTask = Task.detached(priority: .userInitiated) { [weak self] in
+            do { try await Task.sleep(nanoseconds: 35_000_000) } catch { return }
+            let results = PinyinDecoder.shared.alternatives(input: input, context: context, existing: known,
+                                                            terms: terms, useModel: true)
+            guard !Task.isCancelled, !results.isEmpty else { return }
+            await MainActor.run { [weak self] in
+                guard let self, self.ownsKeyboardInput, !Task.isCancelled, self.composing,
+                      self.lastPreedit == snap.preedit, self.rimePage == 0, self.caretIsAtEnd,
+                      !self.barSelectionManual, !self.expanded, !self.namePeekMode, !self.nameMode,
+                      !self.symbolMode else { return }
+                self.decodedCandidates = results.map { ExtraSuggestion(display: $0, commit: $0, consumeSyllables: 0) }
+                self.rebuildBarCandidates(keepingFocus: false)
+                self.renderBar()
+            }
+        }
+    }
 
     private func scheduleExtraCandidates(_ snap: RimeSnapshot) {
         guard Self.isPurePinyin(snap.preedit) else {
@@ -2348,6 +2640,9 @@ final class InputController: IMKInputController {
             await MainActor.run { [weak self] in
                 guard let self, self.ownsKeyboardInput, !Task.isCancelled,
                       self.lastPreedit == preeditSnapshot else { return }
+                if mixed.isEmpty && prefixes.isEmpty && self.mixedCandidates.isEmpty && self.prefixCandidates.isEmpty {
+                    return
+                }
                 self.mixedCandidates = mixed
                 self.prefixCandidates = prefixes
                 guard !self.namePeekMode, !self.nameMode else { return }
@@ -2533,9 +2828,10 @@ final class InputController: IMKInputController {
         guard Self.isPurePinyin(snap.preedit) else { return }
         guard UserPrefs.fmEnhance, composing, snap.candidates.count > 1 else { return }
         let letters = snap.preedit.filter { $0.isLetter }
-        // 短词(2-6 字母)走候选重排,长句(≥7)走整句直出;单字母交给 Rime 词频
-        guard letters.count >= 2 else { return }
-        let isLong = letters.count >= 7
+        let intent = PinyinIntent(snap.preedit)
+        guard letters.count >= 2, caretIsAtEnd, !barSelectionManual, !expanded else { return }
+        let isLong = intent.needsSentence
+        guard isLong || intent.abbreviated || intent.syllables.count >= 2 else { return }
         let preeditSnapshot = snap.preedit
         guard fmRequestedPreedit != preeditSnapshot else { return }
         fmRequestedPreedit = preeditSnapshot
@@ -2578,9 +2874,21 @@ final class InputController: IMKInputController {
             guard let recommended, !recommended.isEmpty else { return }
             await MainActor.run {
                 guard self.ownsKeyboardInput, !Task.isCancelled, self.lastPreedit == preeditSnapshot,
+                      !self.barSelectionManual, !self.expanded, !self.nameMode, !self.namePeekMode, self.caretIsAtEnd,
                       self.fmGeneration == generation else { return }
                 self.fmText = recommended
-                if self.expanded { self.renderGrid() } else { self.renderBar() }
+                if !self.barCandidates.contains(where: { $0.text == recommended }) {
+                    self.rebuildBarCandidates(keepingFocus: true)
+                }
+                if self.expanded {
+                    if !self.gridFlat.contains(where: { $0.text == recommended }) {
+                        self.rebuildGrid()
+                    } else {
+                        self.renderGrid()
+                    }
+                } else {
+                    self.renderBar()
+                }
                 DebugLog.log("AFM \(isLong ? "整句预测" : "短词重排") '\(recommended)' generation=\(generation)")
             }
         }
@@ -2589,6 +2897,10 @@ final class InputController: IMKInputController {
     // MARK: - 文本上屏
 
     private func insertText(_ text: String) {
+        lastMarkedText = ""
+        lastMarkedCaret = -1
+        lastMarkedSelStart = -1
+        lastMarkedSelEnd = -1
         client?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
         // 个人搭配记忆:prev 词 = 提交文本最后 ≤2 个 CJK 字符(纯标点/拉丁提交不更新)
         let cjk = text.filter { c in
@@ -2635,29 +2947,33 @@ final class InputController: IMKInputController {
         guard AXIsProcessTrusted() else {
             if !axPermissionHinted {
                 axPermissionHinted = true
-                DebugLog.log("AX 未授权——辅助功能兜底不可用,请在系统设置给 LiquidIME 授权")
+                DebugLog.log("AX 未授权——辅助功能兜底不可用,请在系统设置给 Liquid 授权")
             }
             return nil
         }
         let systemWide = AXUIElementCreateSystemWide()
         var focused: CFTypeRef?
         guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
-              let element = focused else { return nil }
+              let focusedRef = focused,
+              CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else { return nil }
+        let element = unsafeBitCast(focusedRef, to: AXUIElement.self)
         // 巨型文本(Chromium 网页全文)先探长度,超过 50 万字不拖全文 IPC
         var countRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element as! AXUIElement, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success,
+        if AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success,
            let n = countRef as? Int, n > 500_000 {
             return nil
         }
         var rangeRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element as! AXUIElement, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
-              let rangeValue = rangeRef as! AXValue?,
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+              let rawRange = rangeRef,
+              CFGetTypeID(rawRange) == AXValueGetTypeID(),
               let rangeType = AXValueType(rawValue: kAXValueCFRangeType) else { return nil }
+        let rangeValue = unsafeBitCast(rawRange, to: AXValue.self)
         var range = CFRange(location: 0, length: 0)
         guard AXValueGetType(rangeValue) == rangeType,
               AXValueGetValue(rangeValue, rangeType, &range), range.location > 0 else { return nil }
         var valueRef: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(element as! AXUIElement, kAXValueAttribute as CFString, &valueRef) == .success,
+        guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef) == .success,
               let whole = valueRef as? String else { return nil }
         let ns = whole as NSString
         guard range.location <= ns.length else { return nil }

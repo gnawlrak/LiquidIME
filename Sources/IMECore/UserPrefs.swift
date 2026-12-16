@@ -21,6 +21,9 @@ public enum UserPrefs {
     /// 测试:固定透镜拖拽(droplet-relative-motion 支线移植)——拖拽时水滴钉在屏幕抓取点不动,
     /// 整条候选条(玻璃+字刚体)随手指平移、从水滴下滑过;默认关 = 水滴在条内滑动(kb11 语义)
     public static var dropletFixedLens: Bool { bool("AFMDropletFixedLens", default: false) }
+    /// 人名直达/⌥N 排除纯英文名(如 Tom;display 不含 CJK 即视为英文名;默认关 = 不过滤)。
+    /// 设置窗口(云端模型窗口的「人名」区)现写现生效
+    public static var excludeEnglishNames: Bool { bool("AFMExcludeEnglishNames", default: false) }
 
     /// 候选条字号(13-22,默认 16;仅条态生效——网格几何钉死 28/29,字号动它会破坏滚动闭合)
     public static var candidateFontSize: Int {

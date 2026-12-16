@@ -1,12 +1,15 @@
 import Foundation
 
+/// 调试日志:debug 开关 = AFM_DEBUG=1 环境变量 或 存在标志文件 /tmp/afm-ime-debug
+/// (launchd 拉起的进程拿不到 shell 环境变量,所以用标志文件)。日志写 /tmp/afm-ime.log(AFAM_LOG 可覆盖)。
+/// error 级别不受开关限制(崩溃排查必需),额外写 NSLog 进统一日志。
 public enum DebugLog {
     public static var isDebug: Bool {
-        ProcessInfo.processInfo.environment["LIQUID_DEBUG"] == "1"
+        ProcessInfo.processInfo.environment["AFM_DEBUG"] == "1"
+            || FileManager.default.fileExists(atPath: "/tmp/afm-ime-debug")
     }
     public static var logPath: String {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/LiquidIME/debug.log").path
+        ProcessInfo.processInfo.environment["AFM_LOG"] ?? "/tmp/afm-ime.log"
     }
 
     private static let queue = DispatchQueue(label: "moe.bemly.afm.debuglog")
@@ -17,13 +20,13 @@ public enum DebugLog {
         return f
     }()
 
-    public static func log(_ message: String, file: String = #fileID, line: Int = #line, function: String = #function) {
+    public static func log(_ message: String, file: String = #file, line: Int = #line, function: String = #function) {
         guard isDebug else { return }
         write("DEBUG", message, file: file, line: line, function: function)
     }
 
-    public static func error(_ message: String, file: String = #fileID, line: Int = #line, function: String = #function) {
-        if isDebug { write("ERROR", message, file: file, line: line, function: function) }
+    public static func error(_ message: String, file: String = #file, line: Int = #line, function: String = #function) {
+        write("ERROR", message, file: file, line: line, function: function)
         NSLog("[AFM][ERROR] %@", message)
     }
 
@@ -43,9 +46,7 @@ public enum DebugLog {
         queue.sync {
             if handle == nil {
                 if !FileManager.default.fileExists(atPath: logPath) {
-                    let parent = URL(fileURLWithPath: logPath).deletingLastPathComponent()
-                    try? FileManager.default.createDirectory(at: parent, withIntermediateDirectories: true)
-                    FileManager.default.createFile(atPath: logPath, contents: nil, attributes: [.posixPermissions: 0o600])
+                    FileManager.default.createFile(atPath: logPath, contents: nil)
                 }
                 handle = FileHandle(forWritingAtPath: logPath)
                 handle?.seekToEndOfFile()

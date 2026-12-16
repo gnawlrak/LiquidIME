@@ -129,7 +129,7 @@ public final class RimeEngine: @unchecked Sendable {
         let userDirectory = userDirectory ?? Self.userDirectory()
         try? FileManager.default.createDirectory(at: userDirectory, withIntermediateDirectories: true)
         Self.ensureCandidatePageSize(in: userDirectory)
-        let logDirectory = userDirectory.appendingPathComponent("logs", isDirectory: true)
+        let logDirectory = Self.logDirectory()
         try? FileManager.default.createDirectory(at: logDirectory, withIntermediateDirectories: true)
 
         let sharedDirectory = Self.sharedDirectory()
@@ -312,6 +312,7 @@ public final class RimeEngine: @unchecked Sendable {
     public func clear(_ session: UInt) {
         queue.sync {
             guard session != 0 else { return }
+            LiquidLog.write("rime clear session=\(session)")
             liquid_rime_clear_composition(session)
         }
     }
@@ -399,28 +400,44 @@ public final class RimeEngine: @unchecked Sendable {
     }
 
     private static func frameworkDirectory() -> URL? {
-        let relativePath = "Library/Input Methods/Squirrel.app/Contents/Frameworks"
-        let system = URL(fileURLWithPath: "/").appendingPathComponent(relativePath)
-        let user = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(relativePath)
-        return [system, user].first {
-            FileManager.default.fileExists(atPath: $0.appendingPathComponent("librime.1.dylib").path)
+        if let override = ProcessInfo.processInfo.environment["LIQUID_RIME_LIBRARY_DIR"] {
+            let candidate = URL(fileURLWithPath: override, isDirectory: true)
+            if FileManager.default.fileExists(atPath: candidate.appendingPathComponent("librime.1.dylib").path) {
+                return candidate
+            }
         }
+        if let frameworks = Bundle.main.privateFrameworksURL {
+            let candidate = frameworks.appendingPathComponent("librime.1.dylib")
+            if FileManager.default.fileExists(atPath: candidate.path) {
+                return frameworks
+            }
+        }
+        let repository = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Vendor/rime", isDirectory: true)
+        if FileManager.default.fileExists(atPath: repository.appendingPathComponent("librime.1.dylib").path) {
+            return repository
+        }
+        return nil
     }
 
     private static func sharedDirectory() -> URL {
         if let override = ProcessInfo.processInfo.environment["LIQUID_RIME_SHARED_DIR"] {
             return URL(fileURLWithPath: override)
         }
+        if let bundled = Bundle.main.resourceURL?.appendingPathComponent("rime-shared", isDirectory: true),
+           FileManager.default.fileExists(atPath: bundled.path) {
+            return bundled
+        }
         return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/LiquidIME/Shared", isDirectory: true)
+            .appendingPathComponent("Library/Rime", isDirectory: true)
     }
 
     private static func userDirectory() -> URL {
-        if let override = ProcessInfo.processInfo.environment["LIQUID_RIME_USER_DIR"], !override.isEmpty {
+        if let override = ProcessInfo.processInfo.environment["LIQUID_RIME_USER_DIR"] {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
         return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/LiquidIME/Rime", isDirectory: true)
+            .appendingPathComponent("Library/Application Support/Liquid/Rime", isDirectory: true)
     }
 
     /// 首次运行给 Liquid 自己的 rime_ice 加 8 个候选/页；用户已有自定义则不覆盖。
@@ -428,6 +445,11 @@ public final class RimeEngine: @unchecked Sendable {
         let file = directory.appendingPathComponent("rime_ice.custom.yaml")
         guard !FileManager.default.fileExists(atPath: file.path) else { return }
         try? "patch:\n  menu/page_size: 8\n".write(to: file, atomically: true, encoding: .utf8)
+    }
+
+    private static func logDirectory() -> URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/Liquid", isDirectory: true)
     }
 
 }

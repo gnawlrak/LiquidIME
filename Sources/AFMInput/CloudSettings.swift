@@ -75,6 +75,24 @@ private struct CloudSettingsView: View {
             .formStyle(.grouped)
             .frame(maxHeight: .infinity)
 
+            Divider()
+            HStack {
+                Text("人名")
+                    .font(.title2.weight(.semibold))
+                Spacer()
+                Toggle("排除英文名", isOn: Binding(
+                    get: { UserPrefs.excludeEnglishNames },
+                    set: { excluded in
+                        UserDefaults.standard.set(excluded, forKey: "AFMExcludeEnglishNames")
+                        status = excluded ? "已排除纯英文名(如 Tom)。" : "已恢复英文名。"
+                    }))
+                    .toggleStyle(.switch)
+            }
+            Text("开启后，纯英文显示名的联系人（如 Tom）不再出现在打字候选里；中英混合名不受影响。立即生效，无需保存。")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+
             HStack(spacing: 10) {
                 Menu("填入预设") {
                     Button("DeepSeek") {

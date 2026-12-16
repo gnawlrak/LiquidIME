@@ -9,14 +9,12 @@ import Foundation
 // 输出给 Liquid 候选网格的「部首/笔画/拆字」页使用。
 
 let fm = FileManager.default
-let arguments = CommandLine.arguments
-guard arguments.count == 5 else {
-    fatalError("usage: swift scripts/build_char_meta.swift <stroke.dict.yaml> <radical_pinyin.dict.yaml> <Unihan_IRGSources.txt> <output directory>")
-}
-let strokePath = arguments[1]
-let radicalPath = arguments[2]
-let unihanPath = arguments[3]
-let outDir = arguments[4]
+let strokePath = "/Library/Input Methods/Squirrel.app/Contents/SharedSupport/stroke.dict.yaml"
+let radicalPath = NSHomeDirectory() + "/Library/Rime/radical_pinyin.dict.yaml"
+let unihanPath = ProcessInfo.processInfo.environment["UNIHAN_SRC"]
+    ?? (FileManager.default.fileExists(atPath: "Data/Unihan_IRGSources.txt")
+        ? "Data/Unihan_IRGSources.txt" : "/tmp/Unihan_IRGSources.txt")
+let outDir = CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "Data"
 let outPath = outDir + "/char-meta.tsv"
 
 guard let strokeText = try? String(contentsOfFile: strokePath, encoding: .utf8) else {
@@ -62,7 +60,7 @@ if let unihanText = try? String(contentsOfFile: unihanPath, encoding: .utf8) {
         }
     }
 } else {
-    fatalError("missing \(unihanPath)")
+    print("warning: missing \(unihanPath)，部首编号将为空")
 }
 
 var decomp: [String: (code: String, radical: String)] = [:]

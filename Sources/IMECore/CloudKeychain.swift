@@ -3,7 +3,7 @@ import Security
 
 /// 云端 API Key 存 Keychain，不再明文写 IME defaults。
 public enum CloudKeychain {
-    private static let service = "com.gnawlrak.inputmethod.liquidime.cloud"
+    private static let service = "com.gnawlrak.inputmethod.liquid.cloud"
     private static let account = "api-key"
     private static let lock = NSLock()
     private static var cached: String?

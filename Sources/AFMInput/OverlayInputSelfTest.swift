@@ -15,6 +15,7 @@ enum OverlayInputSelfTest {
         var marked = ""
         var commits: [String] = []
         var caretReads = 0
+        var setMarkedCount = 0
 
         init(identifier: String, caret: NSRect) {
             self.identifier = identifier
@@ -26,7 +27,10 @@ enum OverlayInputSelfTest {
         }
 
         func insertText(_ value: Any?, replacementRange: NSRange) { commits.append(text(value)); marked = "" }
-        func setMarkedText(_ value: Any?, selectionRange: NSRange, replacementRange: NSRange) { marked = text(value) }
+        func setMarkedText(_ value: Any?, selectionRange: NSRange, replacementRange: NSRange) {
+            marked = text(value)
+            setMarkedCount += 1
+        }
         func attributes(forCharacterIndex index: Int, lineHeightRectangle: UnsafeMutablePointer<NSRect>?) -> [AnyHashable: Any]? {
             caretReads += 1
             lineHeightRectangle?.pointee = alternateCaret ?? caret
@@ -70,7 +74,10 @@ enum OverlayInputSelfTest {
         }
         RimeEngine.shared.prepareAndWait()
         guard RimeEngine.shared.isReady else { throw Failure(message: "Rime not ready") }
-        let host = Client(identifier: front, caret: caret.offsetBy(dx: 0, dy: 140))
+        let hostCaret = screen.visibleFrame.width >= 1000
+            ? caret.offsetBy(dx: 460, dy: 140)
+            : caret.offsetBy(dx: 0, dy: 140)
+        let host = Client(identifier: front, caret: hostCaret)
         let overlayController = InputController(server: nil, delegate: nil, client: nil)!
         let hostController = InputController(server: nil, delegate: nil, client: nil)!
         func key(_ controller: InputController, _ client: Client, _ text: String, _ code: UInt16, flags: NSEvent.ModifierFlags = []) -> Bool {
@@ -124,6 +131,12 @@ enum OverlayInputSelfTest {
         try typeNihao()
         hostController.activateServer(host)
         guard key(hostController, host, "a", 0), host.marked == "a" else { throw Failure(message: "Host did not receive its own preedit") }
+        if screen.visibleFrame.width >= 1000 {
+            guard let hostPanel = NSApp.windows.first(where: { $0 is NSPanel && $0.isVisible && $0.screen == screen }),
+                  hostPanel.frame.minX > stableFrame.minX + 300 else {
+                throw Failure(message: "Client switch did not reset caret anchor")
+            }
+        }
         let previousReads = overlay.caretReads
         RunLoop.main.run(until: Date(timeIntervalSinceNow: 1))
         guard overlay.caretReads == previousReads, host.marked == "a" else { throw Failure(message: "Late overlay result repainted the host panel") }
@@ -133,6 +146,63 @@ enum OverlayInputSelfTest {
             throw Failure(message: "Late overlay deactivation disturbed the host composition")
         }
         hostController.deactivateServer(host)
+
+        let originalCapsSwitch = InputController.capsLockSwitchesInputSource
+        defer { InputController.capsLockSwitchesInputSource = originalCapsSwitch }
+
+        func flagsChanged(_ controller: InputController, _ client: Client, flags: NSEvent.ModifierFlags) {
+            if let event = NSEvent.keyEvent(
+                with: .flagsChanged, location: .zero, modifierFlags: flags, timestamp: 0,
+                windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
+                isARepeat: false, keyCode: 57
+            ) {
+                _ = controller.handle(event, client: client)
+            }
+        }
+        func typeHello(_ controller: InputController, _ client: Client) throws {
+            for (letter, code) in zip("hello", [UInt16(4), 14, 37, 37, 31]) {
+                guard key(controller, client, String(letter), code) else { throw Failure(message: "Unhandled \(letter)") }
+            }
+            guard client.marked == "hello" else {
+                throw Failure(message: "Expected marked 'hello', got '\(client.marked)'")
+            }
+        }
+
+        // Case A: 系统开启 Caps Lock 切换输入源，切离前 Caps Lock 不清空预编辑
+        InputController.capsLockSwitchesInputSource = { true }
+        overlayController.activateServer(overlay)
+        try typeHello(overlayController, overlay)
+        flagsChanged(overlayController, overlay, flags: .capsLock)
+        flagsChanged(overlayController, overlay, flags: [])
+        guard overlay.marked == "hello" else {
+            throw Failure(message: "Caps Lock wiped preedit before switch: '\(overlay.marked)'")
+        }
+        let markedBeforeCommit = overlay.setMarkedCount
+        overlayController.commitComposition(overlay)
+        overlayController.deactivateServer(overlay)
+        guard overlay.commits.last == "hello", overlay.marked.isEmpty, overlay.setMarkedCount == markedBeforeCommit else {
+            throw Failure(message: "Case A commit/marked failed: commits=\(overlay.commits) marked='\(overlay.marked)'")
+        }
+
+        // Case B: 系统未开启 Caps Lock 切换输入源，Rime Caps_Lock: clear 前先提交原文
+        InputController.capsLockSwitchesInputSource = { false }
+        overlayController.activateServer(overlay)
+        try typeHello(overlayController, overlay)
+        flagsChanged(overlayController, overlay, flags: .capsLock)
+        guard overlay.commits.last == "hello", overlay.marked.isEmpty else {
+            throw Failure(message: "Case B Caps Lock lost composition: commits=\(overlay.commits) marked='\(overlay.marked)'")
+        }
+        flagsChanged(overlayController, overlay, flags: [])
+        overlayController.deactivateServer(overlay)
+
+        // Case C: 第三方切换跳过 deactivateServer 时兜底提交
+        overlayController.activateServer(overlay)
+        try typeNihao()
+        InputController.finalizeStrandedComposition()
+        guard overlay.commits.last == "nihao", overlay.marked.isEmpty else {
+            throw Failure(message: "Case C stranded composition not committed: commits=\(overlay.commits) marked='\(overlay.marked)'")
+        }
+
         print("PASS: non-frontmost IMK client: nihao → 你好; Command-Space passed through; delayed suggestions and deactivation did not disturb the next client")
     }
 }

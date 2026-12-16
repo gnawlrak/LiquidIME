@@ -94,14 +94,15 @@ public actor CloudProviderExecutor {
     public typealias Configuration = CloudProviderModel.Config
 
     public let configuration: Configuration
-    private let session: URLSession
-
-    public init(configuration: Configuration) throws {
-        self.configuration = configuration
+    private static let sharedSession: URLSession = {
         let c = URLSessionConfiguration.default
         c.timeoutIntervalForRequest = 15   // 云端比端侧慢;超时即失败回落端侧,不无限等
         c.timeoutIntervalForResource = 30
-        self.session = URLSession(configuration: c)
+        return URLSession(configuration: c)
+    }()
+
+    public init(configuration: Configuration) throws {
+        self.configuration = configuration
     }
 
     #if canImport(FoundationModels, _version: 2.0)
@@ -217,7 +218,7 @@ public actor CloudProviderExecutor {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = body
 
-        let (data, urlResp) = try await session.data(for: req)
+        let (data, urlResp) = try await Self.sharedSession.data(for: req)
         guard let http = urlResp as? HTTPURLResponse else {
             throw URLError(.badServerResponse)
         }
