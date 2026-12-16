@@ -144,7 +144,7 @@ public enum IMEInstaller {
             log += "✓ TIS 已注册过(跳过重复注册)\n"
         } else {
             log += "TISRegisterInputSource = \(r.status)\n"
-            if waitUpTo(5) { isRegistered() } {
+            if waitUpTo(5, { isRegistered() }) {
                 log += "✓ TIS 已可见\n"
             } else {
                 log += "⚠︎ TIS 暂不可见 — 首次安装请注销并重新登录一次(登录扫描收录后,以后无需再注销)\n"

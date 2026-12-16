@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build afm-input
+        run: swift build -c release --product afm-input
+
+      - name: Run offline unit self-tests
+        env:
+          LIQUID_SKIP_CONTACTS: "1"
+        run: |
+          .build/release/afm-input --preference-selftest
+
+      - name: Export & verify release bundle (when librime is present)
+        env:
+          LIQUID_SKIP_CONTACTS: "1"
+        run: |
+          if [ -f "/Library/Input Methods/Liquid.app/Contents/Frameworks/librime.1.dylib" ] || [ -f "/Library/Input Methods/Squirrel.app/Contents/Frameworks/librime.1.dylib" ]; then
+            zsh scripts/release_export.sh 0.2.2
+            APP="build/release/LiquidIME.app"
+            BIN="$APP/Contents/MacOS/LiquidInput"
+            plutil -lint "$APP/Contents/Info.plist"
+            codesign --verify --deep --strict "$APP"
+            "$BIN" --privacy-selftest
+            "$BIN" --preference-selftest
+            "$BIN" --decoder-selftest
+            if strings "$BIN" | grep -q "/Users/"; then
+              echo "ERROR: release binary contains /Users/ path leak" >&2
+              exit 1
+            fi
+          else
+            echo "Skipping full bundle export: librime.1.dylib not present on runner"
+          fi

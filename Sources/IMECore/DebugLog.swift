@@ -20,12 +20,12 @@ public enum DebugLog {
         return f
     }()
 
-    public static func log(_ message: String, file: String = #file, line: Int = #line, function: String = #function) {
+    public static func log(_ message: String, file: String = #fileID, line: Int = #line, function: String = #function) {
         guard isDebug else { return }
         write("DEBUG", message, file: file, line: line, function: function)
     }
 
-    public static func error(_ message: String, file: String = #file, line: Int = #line, function: String = #function) {
+    public static func error(_ message: String, file: String = #fileID, line: Int = #line, function: String = #function) {
         write("ERROR", message, file: file, line: line, function: function)
         NSLog("[AFM][ERROR] %@", message)
     }

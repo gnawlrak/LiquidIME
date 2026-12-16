@@ -2,9 +2,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-swift build -c release --product afm-input
+swift build -c release --product afm-input ${=SWIFT_BUILD_FLAGS:-}
 
-APP="build/LiquidIME.app"
+APP="build/Liquid.app"
 if [[ -d "$APP" ]]; then
     # 旧 build 挪进 /tmp 暂存而非废纸篓:废纸篓会被 LaunchServices 扫描注册,同 bundle id 的
     # 旧图标(旧版「液」512pt)会劫持切输入法弹层的图标解析,表现为 HUD 图标巨大无比
@@ -14,14 +14,25 @@ if [[ -d "$APP" ]]; then
 fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
-cp .build/release/afm-input "$APP/Contents/MacOS/LiquidInput"
+xcrun strip -S -o "$APP/Contents/MacOS/LiquidInput" .build/release/afm-input
 cp Data/char-meta.tsv "$APP/Contents/Resources/char-meta.tsv"
 cp Data/lexicon.tsv "$APP/Contents/Resources/lexicon.tsv"
-cp Data/ranker-eval.tsv "$APP/Contents/Resources/ranker-eval.tsv"
-xcrun coremlcompiler compile Data/LiquidRanker.mlpackage "$APP/Contents/Resources"
+[[ -f Data/ranker-eval.tsv ]] && cp Data/ranker-eval.tsv "$APP/Contents/Resources/ranker-eval.tsv"
+[[ -f Data/dict.bin ]] && cp Data/dict.bin "$APP/Contents/Resources/dict.bin"
+[[ -f LICENSE ]] && cp LICENSE "$APP/Contents/Resources/LICENSE"
+[[ -f THIRD_PARTY.md ]] && cp THIRD_PARTY.md "$APP/Contents/Resources/THIRD_PARTY.md"
+[[ -d LICENSES ]] && cp -R LICENSES "$APP/Contents/Resources/LICENSES"
+if xcrun -f coremlcompiler >/dev/null 2>&1; then
+    xcrun coremlcompiler compile Data/LiquidRanker.mlpackage "$APP/Contents/Resources"
+elif [[ -d "/Library/Input Methods/Liquid.app/Contents/Resources/LiquidRanker.mlmodelc" ]]; then
+    cp -R "/Library/Input Methods/Liquid.app/Contents/Resources/LiquidRanker.mlmodelc" "$APP/Contents/Resources/"
+else
+    echo "ERROR: coremlcompiler not found and no precompiled LiquidRanker.mlmodelc available" >&2
+    exit 1
+fi
 
 RIME_SRC="/Library/Input Methods/Squirrel.app/Contents/Frameworks"
-[[ -f "$RIME_SRC/librime.1.dylib" ]] || RIME_SRC="Vendor/rime"
+[[ -f "$RIME_SRC/librime.1.dylib" ]] || RIME_SRC="../Vendor/rime"
 mkdir -p "$APP/Contents/Frameworks"
 cp "$RIME_SRC/librime.1.dylib" "$APP/Contents/Frameworks/"
 if [[ -d "$RIME_SRC/rime-plugins" ]]; then
@@ -45,14 +56,17 @@ if [[ -f Data/logo.png ]]; then
     cp build/icon_128.png "$ICONSET/icon_128x128.png"
     cp build/icon_256.png "$ICONSET/icon_128x128@2x.png"
     cp build/icon_256.png "$ICONSET/icon_256x256.png"
-    iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
+    if ! iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns" 2>/dev/null; then
+        [[ -f "/Library/Input Methods/Liquid.app/Contents/Resources/AppIcon.icns" ]] && \
+            cp "/Library/Input Methods/Liquid.app/Contents/Resources/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
+    fi
 fi
 
 for lproj in zh-Hans en; do
     mkdir -p "$APP/Contents/Resources/$lproj.lproj"
     cat > "$APP/Contents/Resources/$lproj.lproj/InfoPlist.strings" <<'STRINGS'
-"com.gnawlrak.inputmethod.liquidime" = "LiquidIME";
-"com.gnawlrak.inputmethod.liquidime.Hans" = "LiquidIME";
+"com.gnawlrak.inputmethod.liquid" = "Liquid";
+"com.gnawlrak.inputmethod.liquid.Hans" = "Liquid";
 STRINGS
 done
 
@@ -64,12 +78,12 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
 	<key>CFBundleExecutable</key><string>LiquidInput</string>
-	<key>CFBundleIdentifier</key><string>com.gnawlrak.inputmethod.liquidime</string>
+	<key>CFBundleIdentifier</key><string>com.gnawlrak.inputmethod.liquid</string>
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
 	<key>CFBundleName</key><string>Liquid</string>
 	<key>CFBundleDisplayName</key><string>Liquid</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
-	<key>CFBundleShortVersionString</key><string>0.2.2</string>
+	<key>CFBundleShortVersionString</key><string>0.2.0</string>
 	<key>CFBundleVersion</key><string>3</string>
 	<key>NSPrincipalClass</key><string>NSApplication</string>
 	<key>CFBundleIconFile</key><string>AppIcon</string>
@@ -77,7 +91,8 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 	<key>LSBackgroundOnly</key><false/>
 	<key>LSUIElement</key><true/>
 	<key>TICapsLockLanguageSwitchCapable</key><true/>
-	<key>InputMethodConnectionName</key><string>com.gnawlrak.inputmethod.liquidime_Connection</string>
+	<key>NSContactsUsageDescription</key><string>用于按拼音联想本机通讯录中的联系人姓名（仅在您主动授权后读取，不会上传）。</string>
+	<key>InputMethodConnectionName</key><string>com.gnawlrak.inputmethod.liquid_Connection</string>
 	<key>InputMethodServerControllerClass</key><string>afm_input.InputController</string>
 	<key>TISIntendedLanguage</key><string>zh-Hans</string>
 	<key>tsInputMethodCharacterRepertoireKey</key><array><string>Hans</string></array>
@@ -86,9 +101,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 	<dict>
 		<key>tsInputModeListKey</key>
 		<dict>
-			<key>com.gnawlrak.inputmethod.liquidime.Hans</key>
+			<key>com.gnawlrak.inputmethod.liquid.Hans</key>
 			<dict>
-				<key>TISInputSourceID</key><string>com.gnawlrak.inputmethod.liquidime.Hans</string>
+				<key>TISInputSourceID</key><string>com.gnawlrak.inputmethod.liquid.Hans</string>
 				<key>TISIntendedLanguage</key><string>zh-Hans</string>
 				<key>tsInputModeMenuIconFileKey</key><string>menu_icon.pdf</string>
 				<key>tsInputModeAlternateMenuIconFileKey</key><string>menu_icon.pdf</string>
@@ -102,7 +117,7 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 			</dict>
 		</dict>
 		<key>tsVisibleInputModeOrderedArrayKey</key>
-		<array><string>com.gnawlrak.inputmethod.liquidime.Hans</string></array>
+		<array><string>com.gnawlrak.inputmethod.liquid.Hans</string></array>
 	</dict>
 </dict>
 </plist>

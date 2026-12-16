@@ -30,6 +30,16 @@ typedef struct {
     int is_composing;
 } LiquidRimeContext;
 
+typedef struct {
+    char *schema_id;
+    char *name;
+} LiquidRimeSchema;
+
+typedef struct {
+    size_t size;
+    LiquidRimeSchema *list;
+} LiquidRimeSchemaList;
+
 typedef void (*LiquidRimeNotificationHandler)(void *context_object,
                                               uintptr_t session_id,
                                               const char *message_type,
@@ -51,6 +61,9 @@ void liquid_rime_set_notification_handler(LiquidRimeNotificationHandler handler,
 
 uintptr_t liquid_rime_create_session(void);
 bool liquid_rime_select_schema(uintptr_t session_id, const char *schema_id);
+bool liquid_rime_get_schema_list(LiquidRimeSchemaList *out);
+void liquid_rime_free_schema_list(LiquidRimeSchemaList *list);
+bool liquid_rime_get_current_schema(uintptr_t session_id, char *buffer, size_t buffer_size);
 void liquid_rime_destroy_session(uintptr_t session_id);
 bool liquid_rime_process_key(uintptr_t session_id, int keycode, int mask);
 bool liquid_rime_get_commit(uintptr_t session_id, char **commit);

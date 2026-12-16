@@ -96,6 +96,8 @@ final class InputController: IMKInputController {
     private weak var client: IMKTextInput?
     private var session: UInt = 0
     private var currentApp = ""
+    private var activeSchemaID = RimeEngine.preferredSchema
+    private var lastKnownAsciiMode: Bool?
     private var lastModifiers: NSEvent.ModifierFlags = []
     /// Rime 首次部署期间按下的键：全部吞掉排队，就绪后按顺序重放，避免首字漏进宿主
     private var pendingKeys: [(keycode: UInt32, modifiers: UInt32)] = []
@@ -332,7 +334,8 @@ final class InputController: IMKInputController {
             Self.lastActive?.candidateWindow.shiftPanel(toOriginX: originX)
         }
         RimeEngine.shared.prepare()
-        GbrianSync.shared.start()
+        HabitSyncManager.shared.start()
+        NameSourceStore.shared.refreshIfNeeded()
         DebugLog.log("Liquid 控制器初始化")
     }
 
@@ -358,8 +361,16 @@ final class InputController: IMKInputController {
         Self.lastActive = self
         AccentStore.shared.update(bundleIdentifier: client?.bundleIdentifier())
         RimeEngine.shared.prepare()
-        GbrianSync.shared.refreshNamesIfNeeded()
-        GbrianSync.shared.pullHabitsIfNeeded()
+        NameSourceStore.shared.refreshIfNeeded()
+        HabitSyncManager.shared.pullHabitsIfNeeded()
+        ensureSession()
+        if session != 0 {
+            applyUserOptions()
+            if let app = client?.bundleIdentifier(), !app.isEmpty {
+                currentApp = app
+                updateAppOptions()
+            }
+        }
         ensureSession()
         applyUserOptions()
         preedit = ""
@@ -430,6 +441,62 @@ final class InputController: IMKInputController {
 
     override func menu() -> NSMenu! {
         let menu = NSMenu(title: "Liquid")
+        let prefsItem = NSMenuItem(title: "偏好设置…", action: #selector(openCloudSettings(_:)), keyEquivalent: "")
+        prefsItem.target = self
+        menu.addItem(prefsItem)
+
+        let schemas = RimeEngine.shared.availableSchemas()
+        if !schemas.isEmpty {
+            let schemaRoot = NSMenuItem(title: "输入方案", action: nil, keyEquivalent: "")
+            let submenu = NSMenu(title: "输入方案")
+            let current = (session != 0 ? RimeEngine.shared.currentSchema(session) : nil) ?? activeSchemaID
+            for schema in schemas {
+                let item = NSMenuItem(title: "\(schema.name) (\(schema.id))", action: #selector(selectSchemaItem(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = schema.id
+                item.state = (schema.id == current) ? .on : .off
+                submenu.addItem(item)
+            }
+            schemaRoot.submenu = submenu
+            menu.addItem(schemaRoot)
+        }
+
+        let redeployItem = NSMenuItem(title: "重新部署 Rime", action: #selector(redeployRime(_:)), keyEquivalent: "")
+        redeployItem.target = self
+        menu.addItem(redeployItem)
+
+        let depItem = NSMenuItem(title: "依赖自检…", action: #selector(runDependencyCheck(_:)), keyEquivalent: "")
+        depItem.target = self
+        menu.addItem(depItem)
+
+        menu.addItem(.separator())
+
+        let tradItem = NSMenuItem(title: "繁體输出", action: #selector(toggleSimplification(_:)), keyEquivalent: "")
+        tradItem.target = self
+        tradItem.state = UserPrefs.simplification ? .on : .off
+        menu.addItem(tradItem)
+
+        let punctItem = NSMenuItem(title: "全角标点", action: #selector(toggleFullWidthPunct(_:)), keyEquivalent: "")
+        punctItem.target = self
+        punctItem.state = UserPrefs.fullWidthPunct ? .on : .off
+        menu.addItem(punctItem)
+
+        let fuzzyItem = NSMenuItem(title: "模糊音（平翘舌 / n-l / 前后鼻音）", action: #selector(toggleFuzzyPinyin(_:)), keyEquivalent: "")
+        fuzzyItem.target = self
+        fuzzyItem.state = UserPrefs.fuzzyPinyin ? .on : .off
+        menu.addItem(fuzzyItem)
+
+        let fmItem = NSMenuItem(title: "AI 候选与整句增强", action: #selector(toggleFMEnhance(_:)), keyEquivalent: "")
+        fmItem.target = self
+        fmItem.state = UserPrefs.fmEnhance ? .on : .off
+        menu.addItem(fmItem)
+
+        let perAppItem = NSMenuItem(title: "按应用记忆中英文", action: #selector(togglePerAppMode(_:)), keyEquivalent: "")
+        perAppItem.target = self
+        perAppItem.state = UserPrefs.perAppModeEnabled ? .on : .off
+        menu.addItem(perAppItem)
+
+        menu.addItem(.separator())
         let userDir = NSMenuItem(title: "打开用户目录", action: #selector(openUserDirectory(_:)), keyEquivalent: "")
         userDir.target = self
         menu.addItem(userDir)
@@ -442,46 +509,116 @@ final class InputController: IMKInputController {
             action: nil, keyEquivalent: "")
         learning.isEnabled = false
         menu.addItem(learning)
-        let gbrain = NSMenuItem(
-            title: "gbrain 人名：\(GbrianSync.shared.nameCount) 个 · 点击刷新",
-            action: #selector(refreshGbrianNames(_:)), keyEquivalent: "")
-        gbrain.target = self
-        menu.addItem(gbrain)
-        let cloud = NSMenuItem(
-            title: "云端模型设置…",
-            action: #selector(openCloudSettings(_:)), keyEquivalent: "")
-        cloud.target = self
-        menu.addItem(cloud)
-        let namePeekHint = NSMenuItem(
-            title: "人名推荐：输入中按 ⌥N 预览，再按恢复",
-            action: nil, keyEquivalent: "")
-        namePeekHint.isEnabled = false
-        menu.addItem(namePeekHint)
-        let nameHint = NSMenuItem(
-            title: "人名输入：无输入时 ⌥N，Esc 退出",
-            action: nil, keyEquivalent: "")
-        nameHint.isEnabled = false
-        menu.addItem(nameHint)
+        if NameSourceStore.shared.isAvailable {
+            let names = NSMenuItem(
+                title: "人名库：\(NameSourceStore.shared.nameCount) 个 · 点击刷新",
+                action: #selector(refreshGbrianNames(_:)), keyEquivalent: "")
+            names.target = self
+            menu.addItem(names)
+            let namePeekHint = NSMenuItem(
+                title: "人名推荐：输入中按 ⌥N 预览，再按恢复",
+                action: nil, keyEquivalent: "")
+            namePeekHint.isEnabled = false
+            menu.addItem(namePeekHint)
+            let nameHint = NSMenuItem(
+                title: "人名输入：无输入时 ⌥N，Esc 退出",
+                action: nil, keyEquivalent: "")
+            nameHint.isEnabled = false
+            menu.addItem(nameHint)
+        }
         return menu
     }
 
     @objc private func refreshGbrianNames(_ sender: Any?) {
-        GbrianSync.shared.refreshNames(force: true)
+        NameSourceStore.shared.reload()
     }
 
     @objc private func openCloudSettings(_ sender: Any?) {
         CloudSettingsWindowController.shared.show()
     }
 
+    @objc private func selectSchemaItem(_ sender: NSMenuItem) {
+        guard let schemaID = sender.representedObject as? String else { return }
+        ensureSession()
+        if session != 0, RimeEngine.shared.selectSchema(session, schemaID) {
+            activeSchemaID = schemaID
+            applyUserOptions()
+            resetComposition()
+            DebugLog.log("切换输入方案: \(schemaID)")
+        } else {
+            RimeEngine.preferredSchema = schemaID
+            activeSchemaID = schemaID
+        }
+    }
+
+    @objc private func redeployRime(_ sender: Any?) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let ok = RimeEngine.shared.redeploy()
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if ok, self.session != 0 {
+                    self.activeSchemaID = RimeEngine.shared.currentSchema(self.session) ?? RimeEngine.preferredSchema
+                    self.applyUserOptions()
+                }
+                DebugLog.log("重新部署 Rime 完成 ok=\(ok)")
+            }
+        }
+    }
+
+    @objc private func runDependencyCheck(_ sender: Any?) {
+        DispatchQueue.main.async {
+            DependencyChecker.showAlert()
+        }
+    }
+
+    @objc private func toggleSimplification(_ sender: Any?) {
+        UserPrefs.simplification = !UserPrefs.simplification
+        applyUserOptions()
+    }
+
+    @objc private func toggleFullWidthPunct(_ sender: Any?) {
+        UserPrefs.fullWidthPunct = !UserPrefs.fullWidthPunct
+        applyUserOptions()
+    }
+
+    @objc private func toggleFuzzyPinyin(_ sender: Any?) {
+        let enabled = !UserPrefs.fuzzyPinyin
+        UserPrefs.fuzzyPinyin = enabled
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let ok = RimeEngine.shared.setFuzzyPinyinEnabled(enabled)
+            DispatchQueue.main.async {
+                if ok {
+                    self?.applyUserOptions()
+                }
+                DebugLog.log("模糊音切换 enabled=\(enabled) ok=\(ok)")
+            }
+        }
+    }
+
+    @objc private func toggleFMEnhance(_ sender: Any?) {
+        UserPrefs.fmEnhance = !UserPrefs.fmEnhance
+    }
+
+    @objc private func togglePerAppMode(_ sender: Any?) {
+        UserPrefs.perAppModeEnabled = !UserPrefs.perAppModeEnabled
+        if UserPrefs.perAppModeEnabled {
+            updateAppOptions()
+        }
+    }
+
+    private static var appFolderName: String {
+        Bundle.main.bundleIdentifier == "com.gnawlrak.inputmethod.liquidime" ? "LiquidIME" : "Liquid"
+    }
+
     @objc func openUserDirectory(_ sender: Any?) {
         let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Liquid/Rime", isDirectory: true)
+            .appendingPathComponent("Library/Application Support/\(Self.appFolderName)/Rime", isDirectory: true)
         NSWorkspace.shared.open(url)
     }
 
     @objc func openLogs(_ sender: Any?) {
         let url = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/Liquid", isDirectory: true)
+            .appendingPathComponent("Library/Logs/\(Self.appFolderName)", isDirectory: true)
         NSWorkspace.shared.open(url)
     }
 
@@ -574,7 +711,8 @@ final class InputController: IMKInputController {
                !modifiers.contains(.control), !modifiers.contains(.option) {
                 return false
             }
-            if modifiers.contains(.option),
+            if NameSourceStore.shared.isAvailable,
+               modifiers.contains(.option),
                event.keyCode == 45, !event.isARepeat {
                 if composing, !preedit.isEmpty {
                     beginNamePeek()
@@ -674,7 +812,7 @@ final class InputController: IMKInputController {
         nameSelection = 0
         nameGridExpanded = false
         AccentStore.shared.update(bundleIdentifier: client?.bundleIdentifier())
-        GbrianSync.shared.refreshNamesIfNeeded()
+        NameSourceStore.shared.refreshIfNeeded()
         showNameMarkedText()
         renderNameCandidates()
         DebugLog.log("进入人名模式")
@@ -1556,6 +1694,22 @@ final class InputController: IMKInputController {
         guard composing, !barCandidates.isEmpty else { return false }
         let keyCode = Int(event.keyCode)
 
+        // ⌃⌫ / ⌥⌫：遗忘当前高亮候选的个人学习记录
+        if keyCode == 51, modifiers.contains(.control) || modifiers.contains(.option) {
+            let idx = selectedBarIndex()
+            if barCandidates.indices.contains(idx) {
+                let text = barCandidates[idx].text
+                let key = PersonalRanking.pendingPinyin(preedit)
+                if !key.isEmpty, !text.isEmpty {
+                    PersonalRanking.shared.forget(input: key, candidate: text)
+                    DebugLog.log("忘词 key='\(key)' text='\(text)'")
+                    rebuildBarCandidates(keepingFocus: false)
+                    renderBar()
+                }
+            }
+            return true
+        }
+
         // ⌥←/⌥→：在拼音串内移动光标
         if modifiers.contains(.option), keyCode == 123 || keyCode == 124 {
             _ = moveCaret(left: keyCode == 123)
@@ -1621,6 +1775,21 @@ final class InputController: IMKInputController {
     private func handleGridKey(_ event: NSEvent) -> Bool {
         guard expanded else { return false }
         let keyCode = Int(event.keyCode)
+        if keyCode == 51,
+           event.modifierFlags.contains(.control) || event.modifierFlags.contains(.option) {
+            if gridFlat.indices.contains(gridSelected) {
+                let text = gridFlat[gridSelected].text
+                let key = PersonalRanking.pendingPinyin(preedit)
+                if !key.isEmpty, !text.isEmpty {
+                    PersonalRanking.shared.forget(input: key, candidate: text)
+                    DebugLog.log("网格忘词 key='\(key)' text='\(text)'")
+                    rebuildBarCandidates(keepingFocus: false)
+                    rebuildGrid(selectingID: nil)
+                    renderGrid()
+                }
+            }
+            return true
+        }
         let rows = gridRows()
         let position = gridPosition(of: gridSelected, in: rows)
         switch keyCode {
@@ -1807,16 +1976,20 @@ final class InputController: IMKInputController {
 
     private func recordSelection(_ text: String, input: String, explicit: Bool) {
         guard !input.isEmpty else { return }
+        guard PrivacyGuard.allowsPersonalLearning(hostBundleID: client?.bundleIdentifier()) else {
+            DebugLog.log("安全输入态跳过个人学习")
+            return
+        }
         PersonalRanking.shared.record(input: input, candidate: text, explicit: explicit)
         if text.count <= 12 {
             feedback = (input, text, text.count, ProcessInfo.processInfo.systemUptime + 2)
         }
         PersonalRanking.shared.recordCollocation(prev: lastCommittedToken, key: input, word: text)
-        GbrianSync.shared.recordSelection(input: input, candidate: text)
+        HabitSyncManager.shared.recordSelection(input: input, candidate: text)
     }
 
     private func gbrainNameMatches(for input: String, limit: Int = 4) -> [GbrianNameMatch] {
-        let matches = GbrianSync.shared.nameMatches(for: input, limit: limit)
+        let matches = NameSourceStore.shared.nameMatches(for: input, limit: limit)
         let key = PersonalRanking.inputKey(input)
         guard !key.isEmpty, matches.count > 1 else { return matches }
         return matches.sorted { lhs, rhs in
@@ -1883,8 +2056,9 @@ final class InputController: IMKInputController {
         guard session == 0, RimeEngine.shared.isReady else { return }
         session = RimeEngine.shared.createSession()
         if session != 0 {
+            activeSchemaID = RimeEngine.shared.currentSchema(session) ?? RimeEngine.preferredSchema
             applyUserOptions()
-            DebugLog.log("Rime 会话建立 id=\(session)")
+            DebugLog.log("Rime 会话建立 id=\(session) schema=\(activeSchemaID)")
         }
     }
 
@@ -1892,10 +2066,22 @@ final class InputController: IMKInputController {
         guard session != 0 else { return }
         let fullWidth = UserPrefs.fullWidthPunct
         RimeEngine.shared.setOption(session, "ascii_punct", !fullWidth)
+        RimeEngine.shared.setOption(session, "traditionalization", UserPrefs.simplification)
+        RimeEngine.shared.setOption(session, "simplification", UserPrefs.simplification)
     }
 
     private func updateAppOptions() {
-        // rime-ice 的 app_options 由 Rime 配置自行处理；这里保留钩子。
+        guard session != 0, !composing, UserPrefs.perAppModeEnabled else { return }
+        if let desiredAscii = UserPrefs.preferredAsciiMode(for: currentApp) {
+            let currentAscii = RimeEngine.shared.getOption(session, "ascii_mode")
+            if currentAscii != desiredAscii {
+                RimeEngine.shared.setOption(session, "ascii_mode", desiredAscii)
+                asciiMode = desiredAscii
+                lastKnownAsciiMode = desiredAscii
+            } else {
+                lastKnownAsciiMode = currentAscii
+            }
+        }
     }
 
     private func processKey(_ keycode: UInt32, modifiers: UInt32) -> Bool {
@@ -1967,6 +2153,11 @@ final class InputController: IMKInputController {
         snapshot = snap
         preedit = snap.preedit
         composing = snap.isComposing && !snap.preedit.isEmpty
+        if UserPrefs.perAppModeEnabled, !currentApp.isEmpty,
+           let previousAscii = lastKnownAsciiMode, previousAscii != snap.isAsciiMode {
+            UserPrefs.recordAppAsciiMode(snap.isAsciiMode, for: currentApp)
+        }
+        lastKnownAsciiMode = snap.isAsciiMode
         asciiMode = snap.isAsciiMode
         displayed = snap.candidates
         rimeHighlighted = snap.highlighted
@@ -2575,6 +2766,7 @@ final class InputController: IMKInputController {
     // MARK: - AFM3 重排（只提示，不抢焦点）
 
     private func scheduleDecoder(_ snap: RimeSnapshot, input: String) {
+        guard RimeEngine.isFullPinyinSchema(activeSchemaID) else { return }
         guard input.count >= 3, !snap.preedit.contains("'"), !snap.candidates.isEmpty else { return }
         guard decodePreedit != snap.preedit else { return }
         decodePreedit = snap.preedit
@@ -2827,6 +3019,11 @@ final class InputController: IMKInputController {
     private func scheduleFMPrediction(_ snap: RimeSnapshot) {
         guard Self.isPurePinyin(snap.preedit) else { return }
         guard UserPrefs.fmEnhance, composing, snap.candidates.count > 1 else { return }
+        let hostID = client?.bundleIdentifier()
+        guard PrivacyGuard.allowsCloudOrLLM(hostBundleID: hostID) else {
+            DebugLog.log("AI 跳过: 安全输入态或敏感应用(\(hostID ?? "-"))")
+            return
+        }
         let letters = snap.preedit.filter { $0.isLetter }
         let intent = PinyinIntent(snap.preedit)
         guard letters.count >= 2, caretIsAtEnd, !barSelectionManual, !expanded else { return }
@@ -2847,6 +3044,7 @@ final class InputController: IMKInputController {
             guard !Task.isCancelled, let self else { return }
             let stillCurrent = await MainActor.run {
                 self.ownsKeyboardInput && self.lastPreedit == preeditSnapshot && self.fmGeneration == generation
+                    && PrivacyGuard.allowsCloudOrLLM(hostBundleID: self.client?.bundleIdentifier())
             }
             guard stillCurrent else { return }
             // 上文在真正出手时才抓(IMK 优先,AX 兜底):避免每次按键都走 IMK/AX 读文本
@@ -2921,6 +3119,11 @@ final class InputController: IMKInputController {
     /// 光标前 ≤60 字:IMK attributedSubstring 为主,拿不到(App 支持残缺/返回空)时
     /// 走辅助功能 AX 读焦点元素兜底;两条路都没有 → 空串(短词门控按句首处理,不猜)
     static func contextBeforeCaret(_ client: Any?) -> String {
+        let hostBundleID = (client as? IMKTextInput)?.bundleIdentifier()
+        guard PrivacyGuard.allowsContextAccess(hostBundleID: hostBundleID) else {
+            DebugLog.log("上文跳过: 安全输入态或黑名单(\(hostBundleID ?? "-"))")
+            return ""
+        }
         if let textInput = client as? IMKTextInput {
             let selection = textInput.selectedRange()
             if selection.location != NSNotFound, selection.location > 0 {

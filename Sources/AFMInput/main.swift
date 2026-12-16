@@ -226,6 +226,15 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
 // CLI 安装器模式(参考 squirrel --register-input-source 等)
 let cliArgs = CommandLine.arguments
+if cliArgs.dropFirst().first == "--privacy-selftest" {
+    do {
+        try PrivacyAndFeatureSelfTest.run()
+        exit(0)
+    } catch {
+        fputs("FAIL: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+}
 if cliArgs.dropFirst().first == "--preference-selftest" {
     do {
         try PreferenceSelfTest.run()
@@ -244,6 +253,7 @@ if cliArgs.dropFirst().first == "--decoder-selftest" {
         exit(1)
     }
 }
+#if !LIQUID_RELEASE
 if cliArgs.dropFirst().first == "--ime-bench" {
     guard cliArgs.count >= 3 else {
         fputs("usage: LiquidInput --ime-bench <cases.tsv> [--out <report.tsv>]\n", stderr)
@@ -260,6 +270,7 @@ if cliArgs.dropFirst().first == "--ime-bench" {
         exit(1)
     }
 }
+#endif
 if cliArgs.dropFirst().first == "--decode-query" {
     let queries = cliArgs.dropFirst(2)
     for query in queries {
@@ -271,6 +282,7 @@ if cliArgs.dropFirst().first == "--decode-query" {
     }
     exit(0)
 }
+#if !LIQUID_RELEASE
 if cliArgs.dropFirst().first == "--rank-selftest" {
     do {
         try RankerSelfTest.run()
@@ -284,6 +296,7 @@ if cliArgs.dropFirst().first == "--promo-demo" {
     PromoLiveDemo.run()
     exit(0)
 }
+#endif
 if cliArgs.dropFirst().first == "--overlay-selftest" {
     let status: Int32
     do {
@@ -833,6 +846,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let connName = (Bundle.main.object(forInfoDictionaryKey: "InputMethodConnectionName") as? String) ?? "AFMInput_Connection"
         server = IMKServer(name: connName, bundleIdentifier: Bundle.main.bundleIdentifier)
         InputController.startObservingInputSourceChanges()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
+            let report = DependencyChecker.check()
+            DebugLog.log("依赖自检: healthy=\(report.allHealthy)\n\(report.summaryText)")
+            if !report.allHealthy,
+               ProcessInfo.processInfo.environment["LIQUID_DISABLE_STARTUP_ALERT"] != "1" {
+                DependencyChecker.showAlert()
+            }
+        }
         DispatchQueue.global(qos: .utility).async { _ = CharMetaStore.shared } // 预加载部首/笔画/拆字索引
         DebugLog.log("输入法启动 build=\(Self.buildTag): bundle=\(Bundle.main.bundleIdentifier ?? "?") connection=\(connName) debug=\(DebugLog.isDebug) 日志=\(DebugLog.logPath)")
         DebugLog.log("设置: 全角=\(UserPrefs.fullWidthPunct) FM=\(UserPrefs.fmEnhance) 字号=\(UserPrefs.candidateFontSize)(Rime 词频/模糊音由雾凇配置托管)")

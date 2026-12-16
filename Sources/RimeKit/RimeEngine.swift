@@ -63,8 +63,52 @@ public struct RimeStep: Sendable {
     }
 }
 
+public struct RimeSchemaInfo: Equatable, Sendable {
+    public let id: String
+    public let name: String
+
+    public init(id: String, name: String) {
+        self.id = id
+        self.name = name
+    }
+}
+
+public struct RimeDependencyReport: Equatable, Sendable {
+    public let librimeLoaded: Bool
+    public let sharedDefaultYamlExists: Bool
+    public let userDirWritable: Bool
+    public let sharedDirPath: String
+    public let userDirPath: String
+
+    public var isHealthy: Bool {
+        librimeLoaded && sharedDefaultYamlExists && userDirWritable
+    }
+}
+
 public final class RimeEngine: @unchecked Sendable {
     public static let shared = RimeEngine()
+    public static let preferredSchemaKey = "LiquidPreferredSchema"
+
+    public static var preferredSchema: String {
+        get {
+            let value = UserDefaults.standard.string(forKey: preferredSchemaKey)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            return value.isEmpty ? "rime_ice" : value
+        }
+        set {
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            UserDefaults.standard.set(trimmed.isEmpty ? "rime_ice" : trimmed, forKey: preferredSchemaKey)
+        }
+    }
+
+    public static func isFullPinyinSchema(_ schemaID: String) -> Bool {
+        let lower = schemaID.lowercased()
+        if lower.isEmpty || lower == "rime_ice" { return true }
+        for nonFull in ["double_pinyin", "wubi", "cangjie", "stroke", "bopomofo", "t9"] {
+            if lower.contains(nonFull) { return false }
+        }
+        return lower.contains("pinyin")
+    }
 
     private let queue = DispatchQueue(label: "com.gnawlrak.liquid.rime", qos: .userInitiated)
     private let stateLock = NSLock()
@@ -165,16 +209,208 @@ public final class RimeEngine: @unchecked Sendable {
         LiquidLog.write("prepare: ready=\(isReady)")
     }
 
-    public func createSession(schema: String = "rime_ice") -> UInt {
+    public func createSession(schema: String? = nil) -> UInt {
         queue.sync {
             guard isReady else { return 0 }
+            let target = schema ?? Self.preferredSchema
             let session = liquid_rime_create_session()
             if session != 0 {
-                _ = liquid_rime_select_schema(session, schema)
+                if !liquid_rime_select_schema(session, target), target != "rime_ice" {
+                    _ = liquid_rime_select_schema(session, "rime_ice")
+                }
             }
-            LiquidLog.write("session: create \(session) schema=\(schema)")
+            LiquidLog.write("session: create \(session) schema=\(target)")
             return session
         }
+    }
+
+    public func availableSchemas() -> [RimeSchemaInfo] {
+        var result: [RimeSchemaInfo] = queue.sync {
+            guard isReady else { return [] }
+            var list = LiquidRimeSchemaList()
+            guard liquid_rime_get_schema_list(&list) else { return [] }
+            defer { liquid_rime_free_schema_list(&list) }
+            guard let ptr = list.list, list.size > 0 else { return [] }
+            return (0..<list.size).compactMap { index in
+                let item = ptr[index]
+                guard let idPtr = item.schema_id else { return nil }
+                let id = String(cString: idPtr)
+                guard !id.isEmpty else { return nil }
+                let name = item.name.map { String(cString: $0) } ?? id
+                return RimeSchemaInfo(id: id, name: name.isEmpty ? id : name)
+            }
+        }
+        var seen = Set(result.map(\.id))
+        for directory in [Self.userDirectory(), Self.sharedDirectory()] {
+            guard let files = try? FileManager.default.contentsOfDirectory(
+                at: directory, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+            ) else { continue }
+            for file in files.sorted(by: { $0.lastPathComponent < $1.lastPathComponent }) {
+                let filename = file.lastPathComponent
+                guard filename.hasSuffix(".schema.yaml") else { continue }
+                let id = String(filename.dropLast(".schema.yaml".count))
+                guard id == "rime_ice" || id.hasPrefix("double_pinyin") else { continue }
+                guard seen.insert(id).inserted else { continue }
+                let name = Self.parseSchemaName(at: file) ?? id
+                result.append(RimeSchemaInfo(id: id, name: name))
+            }
+        }
+        return result
+    }
+
+    private static func parseSchemaName(at url: URL) -> String? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        var inSchema = false
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("#") || trimmed.isEmpty { continue }
+            if !rawLine.hasPrefix(" ") && !rawLine.hasPrefix("\t") {
+                inSchema = (trimmed == "schema:")
+                continue
+            }
+            if inSchema, trimmed.hasPrefix("name:") {
+                let value = trimmed.dropFirst("name:".count)
+                    .split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first?
+                    .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "\"'"))) ?? ""
+                return value.isEmpty ? nil : value
+            }
+        }
+        return nil
+    }
+
+    public func currentSchema(_ session: UInt) -> String? {
+        queue.sync {
+            guard session != 0 else { return nil }
+            var buffer = [CChar](repeating: 0, count: 128)
+            guard liquid_rime_get_current_schema(session, &buffer, buffer.count) else { return nil }
+            let value = String(cString: buffer)
+            return value.isEmpty ? nil : value
+        }
+    }
+
+    @discardableResult
+    public func selectSchema(_ session: UInt, _ schemaID: String) -> Bool {
+        var ok = queue.sync { () -> Bool in
+            guard isReady, session != 0 else { return false }
+            return liquid_rime_select_schema(session, schemaID)
+        }
+        if !ok, isReady, session != 0, ensureSchemaInUserDefaultCustom(schemaID) {
+            if redeploy() {
+                ok = queue.sync { liquid_rime_select_schema(session, schemaID) }
+            }
+        }
+        if ok {
+            Self.preferredSchema = schemaID
+        }
+        return ok
+    }
+
+    private func ensureSchemaInUserDefaultCustom(_ schemaID: String) -> Bool {
+        let dir = Self.userDirectory()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("default.custom.yaml")
+        let existing = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+        if existing.contains("schema: \(schemaID)") { return false }
+
+        var schemas: [String] = []
+        for raw in existing.split(whereSeparator: \.isNewline) {
+            let t = raw.trimmingCharacters(in: .whitespaces)
+            if t.hasPrefix("- schema:") {
+                let item = t.dropFirst("- schema:".count)
+                    .split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first?
+                    .trimmingCharacters(in: .whitespaces) ?? ""
+                if !item.isEmpty, !schemas.contains(item) { schemas.append(item) }
+            }
+        }
+        if schemas.isEmpty { schemas.append("rime_ice") }
+        if !schemas.contains(schemaID) { schemas.append(schemaID) }
+
+        let lines = ["patch:", "  schema_list:"] + schemas.map { "    - schema: \($0)" }
+        let content = lines.joined(separator: "\n") + "\n"
+        return (try? content.write(to: file, atomically: true, encoding: .utf8)) != nil
+    }
+
+    @discardableResult
+    public func setFuzzyPinyinEnabled(
+        _ enabled: Bool,
+        userDirectory: URL? = nil,
+        redeploy shouldRedeploy: Bool = true
+    ) -> Bool {
+        let dir = userDirectory ?? Self.userDirectory()
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appendingPathComponent("rime_ice.custom.yaml")
+        let raw = (try? String(contentsOf: file, encoding: .utf8)) ?? "patch:\n  menu/page_size: 8\n"
+
+        let beginMarker = "# liquid-fuzzy-begin"
+        let endMarker = "# liquid-fuzzy-end"
+        var keptLines: [String] = []
+        var skippingMarked = false
+        var skippingAlgebra = false
+        for line in raw.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed == beginMarker { skippingMarked = true; continue }
+            if trimmed == endMarker { skippingMarked = false; continue }
+            if skippingMarked { continue }
+            if trimmed == "engine/filters/@before 0: lua_filter@*liquid_fuzzy" { continue }
+            if trimmed == "speller/algebra/+:" { skippingAlgebra = true; continue }
+            if skippingAlgebra {
+                if trimmed.hasPrefix("- 'fuzz/") || trimmed.hasPrefix("- \"fuzz/") || trimmed.isEmpty {
+                    continue
+                }
+                skippingAlgebra = false
+            }
+            keptLines.append(line)
+        }
+        while keptLines.last?.trimmingCharacters(in: .whitespaces).isEmpty == true {
+            keptLines.removeLast()
+        }
+        if keptLines.isEmpty {
+            keptLines = ["patch:", "  menu/page_size: 8"]
+        }
+        if enabled {
+            keptLines.append(contentsOf: [
+                "  \(beginMarker)",
+                "  engine/filters/@before 0: lua_filter@*liquid_fuzzy",
+                "  speller/algebra/+:",
+                "    - 'fuzz/^([zcs])h([aeiou])/$1$2/'",
+                "    - 'fuzz/^([zcs])([aeiou])/$1h$2/'",
+                "    - 'fuzz/^n([aeiouv])/l$1/'",
+                "    - 'fuzz/^l([aeiouv])/n$1/'",
+                "    - 'fuzz/([aei])ng$/$1n/'",
+                "    - 'fuzz/([aei])n$/$1ng/'",
+                "  \(endMarker)",
+            ])
+        }
+        let updated = keptLines.joined(separator: "\n") + "\n"
+        guard (try? updated.write(to: file, atomically: true, encoding: .utf8)) != nil else {
+            return false
+        }
+        if shouldRedeploy, isReady {
+            return self.redeploy()
+        }
+        return true
+    }
+
+    public func dependencyReport() -> RimeDependencyReport {
+        let fm = FileManager.default
+        let shared = Self.sharedDirectory()
+        let user = Self.userDirectory()
+        let sharedDefault = shared.appendingPathComponent("default.yaml").path
+        var isDir: ObjCBool = false
+        let userExists = fm.fileExists(atPath: user.path, isDirectory: &isDir) && isDir.boolValue
+        let writable = userExists && fm.isWritableFile(atPath: user.path)
+        let loadedNow: Bool = {
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            return loaded || Self.frameworkDirectory() != nil
+        }()
+        return RimeDependencyReport(
+            librimeLoaded: loadedNow,
+            sharedDefaultYamlExists: fm.fileExists(atPath: sharedDefault),
+            userDirWritable: writable || !userExists,
+            sharedDirPath: shared.path,
+            userDirPath: user.path
+        )
     }
 
     public func destroySession(_ session: UInt) {
@@ -432,12 +668,16 @@ public final class RimeEngine: @unchecked Sendable {
             .appendingPathComponent("Library/Rime", isDirectory: true)
     }
 
+    private static var appFolderName: String {
+        Bundle.main.bundleIdentifier == "com.gnawlrak.inputmethod.liquidime" ? "LiquidIME" : "Liquid"
+    }
+
     private static func userDirectory() -> URL {
         if let override = ProcessInfo.processInfo.environment["LIQUID_RIME_USER_DIR"] {
             return URL(fileURLWithPath: override, isDirectory: true)
         }
         return FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Liquid/Rime", isDirectory: true)
+            .appendingPathComponent("Library/Application Support/\(appFolderName)/Rime", isDirectory: true)
     }
 
     /// 首次运行给 Liquid 自己的 rime_ice 加 8 个候选/页；用户已有自定义则不覆盖。
@@ -448,8 +688,11 @@ public final class RimeEngine: @unchecked Sendable {
     }
 
     private static func logDirectory() -> URL {
-        FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/Liquid", isDirectory: true)
+        if let override = ProcessInfo.processInfo.environment["LIQUID_RIME_LOG_DIR"] {
+            return URL(fileURLWithPath: override, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/\(appFolderName)", isDirectory: true)
     }
 
 }

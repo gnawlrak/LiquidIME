@@ -11,11 +11,35 @@ public enum UserPrefs {
     /// 英文直通模式(Shift 轻点与设置面板均可切;InputController 另有 AFMEnglishMode 直读写,语义一致)
     public static var englishMode: Bool { bool("AFMEnglishMode", default: false) }
     /// 模糊拼音 zh/z、ch/c、sh/s + 前后鼻音(默认开;关 = 只认精确拼音)
-    public static var fuzzyPinyin: Bool { bool("AFMFuzzyPinyin", default: true) }
+    public static var fuzzyPinyin: Bool {
+        get { bool("AFMFuzzyPinyin", default: true) }
+        set { UserDefaults.standard.set(newValue, forKey: "AFMFuzzyPinyin") }
+    }
     /// 中文模式全角标点映射(默认开;关 = 标点半角原样直通)
-    public static var fullWidthPunct: Bool { bool("AFMFullWidthPunct", default: true) }
+    public static var fullWidthPunct: Bool {
+        get { bool("AFMFullWidthPunct", default: true) }
+        set { UserDefaults.standard.set(newValue, forKey: "AFMFullWidthPunct") }
+    }
     /// FM 增强:候选重排 + 整句预测(默认开;关 = 纯词典,不占位不转圈)
-    public static var fmEnhance: Bool { bool("AFMFMEnhance", default: true) }
+    public static var fmEnhance: Bool {
+        get { bool("AFMFMEnhance", default: true) }
+        set { UserDefaults.standard.set(newValue, forKey: "AFMFMEnhance") }
+    }
+    /// 繁體输出（对应 Rime `simplification` option；默认关）
+    public static var simplification: Bool {
+        get { bool("LiquidSimplification", default: false) }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidSimplification") }
+    }
+    /// 按应用记忆中英文状态（默认开）
+    public static var perAppModeEnabled: Bool {
+        get { bool("LiquidPerAppMode", default: true) }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidPerAppMode") }
+    }
+    /// 同步后端选择（"" 自动 / "none" / "icloud" / "gbrain"）
+    public static var syncBackendID: String {
+        get { UserDefaults.standard.string(forKey: "LiquidSyncBackend") ?? "" }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidSyncBackend") }
+    }
     /// 用户词频乘法 + 用户词库最高档(默认开;关 = 词典权重原样,学习数据保留)
     public static var userFreq: Bool { bool("AFMUserFreqEnabled", default: true) }
     /// 测试:固定透镜拖拽(droplet-relative-motion 支线移植)——拖拽时水滴钉在屏幕抓取点不动,
@@ -23,10 +47,68 @@ public enum UserPrefs {
     public static var dropletFixedLens: Bool { bool("AFMDropletFixedLens", default: false) }
     /// 人名直达/⌥N 排除纯英文名(如 Tom;display 不含 CJK 即视为英文名;默认关 = 不过滤)。
     /// 设置窗口(云端模型窗口的「人名」区)现写现生效
-    public static var excludeEnglishNames: Bool { bool("AFMExcludeEnglishNames", default: false) }
+    public static var excludeEnglishNames: Bool {
+        get { bool("AFMExcludeEnglishNames", default: false) }
+        set { UserDefaults.standard.set(newValue, forKey: "AFMExcludeEnglishNames") }
+    }
 
     /// 候选条字号(13-22,默认 16;仅条态生效——网格几何钉死 28/29,字号动它会破坏滚动闭合)
     public static var candidateFontSize: Int {
-        UserDefaults.standard.object(forKey: "AFMCandidateFontSize") as? Int ?? 16
+        get {
+            let value = UserDefaults.standard.object(forKey: "AFMCandidateFontSize") as? Int ?? 16
+            return min(22, max(13, value))
+        }
+        set {
+            UserDefaults.standard.set(min(22, max(13, newValue)), forKey: "AFMCandidateFontSize")
+        }
+    }
+
+    public static let perAppAsciiKey = "LiquidPerAppAsciiOverrides"
+
+    public static let defaultEnglishApps: Set<String> = [
+        "com.apple.Terminal",
+        "com.googlecode.iterm2",
+        "dev.warp.Warp-Stable",
+        "com.mitchellh.ghostty",
+        "net.kovidgoyal.kitty",
+        "io.alacritty",
+        "com.github.wez.wezterm",
+        "co.zeit.hyper",
+        "com.apple.dt.Xcode",
+        "com.microsoft.VSCode",
+        "com.todesktop.230313mzl4w4u92",
+        "dev.zed.Zed",
+        "com.sublimetext.4",
+    ]
+
+    public static func preferredAsciiMode(for bundleID: String?) -> Bool? {
+        guard perAppModeEnabled,
+              let bundleID = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleID.isEmpty else {
+            return nil
+        }
+        let overrides = UserDefaults.standard.dictionary(forKey: perAppAsciiKey) as? [String: Bool] ?? [:]
+        if let explicit = overrides[bundleID] {
+            return explicit
+        }
+        if defaultEnglishApps.contains(bundleID) || bundleID.hasPrefix("com.jetbrains.") {
+            return true
+        }
+        return false
+    }
+
+    public static func recordAppAsciiMode(_ ascii: Bool, for bundleID: String?) {
+        guard perAppModeEnabled,
+              let bundleID = bundleID?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !bundleID.isEmpty else {
+            return
+        }
+        var overrides = UserDefaults.standard.dictionary(forKey: perAppAsciiKey) as? [String: Bool] ?? [:]
+        overrides[bundleID] = ascii
+        UserDefaults.standard.set(overrides, forKey: perAppAsciiKey)
+    }
+
+    public static func clearPerAppAsciiOverrides() {
+        UserDefaults.standard.removeObject(forKey: perAppAsciiKey)
     }
 }

@@ -36,6 +36,10 @@ public final class FMReranker {
         label: String, instructions: String, prompt: String,
         allowOnDeviceFallback: Bool = true
     ) async -> String? {
+        guard !PrivacyGuard.isSecureInputActive() else {
+            DebugLog.log("AI 跳过: 安全输入态")
+            return nil
+        }
         if ModelPrefs.cloudEnabled, let cfg = CloudProviderModel.configured() {
             let t0 = Date()
             do {

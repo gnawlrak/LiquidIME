@@ -93,6 +93,50 @@ bool liquid_rime_select_schema(uintptr_t session_id, const char *schema_id) {
     return g_api && g_api->select_schema((RimeSessionId) session_id, schema_id);
 }
 
+bool liquid_rime_get_schema_list(LiquidRimeSchemaList *out) {
+    if (!g_api || !out) {
+        return false;
+    }
+    memset(out, 0, sizeof(*out));
+    RimeSchemaList list = {0};
+    if (!g_api->get_schema_list(&list)) {
+        return false;
+    }
+    out->size = list.size;
+    if (list.size > 0) {
+        out->list = calloc(list.size, sizeof(LiquidRimeSchema));
+        for (size_t i = 0; i < list.size; i++) {
+            const char *sid = list.list[i].schema_id;
+            const char *sname = list.list[i].name;
+            out->list[i].schema_id = strdup(sid ? sid : "");
+            out->list[i].name = strdup(sname ? sname : (sid ? sid : ""));
+        }
+    }
+    g_api->free_schema_list(&list);
+    return true;
+}
+
+void liquid_rime_free_schema_list(LiquidRimeSchemaList *list) {
+    if (!list) {
+        return;
+    }
+    if (list->list) {
+        for (size_t i = 0; i < list->size; i++) {
+            free(list->list[i].schema_id);
+            free(list->list[i].name);
+        }
+        free(list->list);
+    }
+    memset(list, 0, sizeof(*list));
+}
+
+bool liquid_rime_get_current_schema(uintptr_t session_id, char *buffer, size_t buffer_size) {
+    if (!g_api || !buffer || buffer_size == 0) {
+        return false;
+    }
+    return g_api->get_current_schema((RimeSessionId) session_id, buffer, buffer_size);
+}
+
 void liquid_rime_destroy_session(uintptr_t session_id) {
     if (g_api) {
         g_api->destroy_session((RimeSessionId) session_id);

@@ -61,18 +61,34 @@ final class GbrianSync {
     private var syncInFlight = false
     private var lastHabitPullAt: Date = .distantPast
 
+    static var isEnabled: Bool {
+        if let raw = ProcessInfo.processInfo.environment["LIQUID_GBRAIN_ENABLED"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           !raw.isEmpty {
+            return raw == "1" || raw == "true" || raw == "yes" || raw == "on"
+        }
+        if let override = UserDefaults.standard.object(forKey: "LiquidGBrainEnabled") as? Bool {
+            return override
+        }
+        return Bundle.main.bundleIdentifier != "com.gnawlrak.inputmethod.liquidime"
+    }
+
     private init() {
+        let folder = Bundle.main.bundleIdentifier == "com.gnawlrak.inputmethod.liquidime"
+            ? "LiquidIME" : "Liquid"
         let directory = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Application Support/Liquid", isDirectory: true)
+            .appendingPathComponent("Library/Application Support/\(folder)", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         cacheURL = directory.appendingPathComponent("gbrian-names.json")
-        loadCache()
+        if Self.isEnabled {
+            loadCache()
+        }
     }
 
     var nameCount: Int { people.count }
 
     func start() {
-        guard !started else { return }
+        guard Self.isEnabled, !started else { return }
         started = true
         refreshNamesIfNeeded()
         lastHabitPullAt = Date()
@@ -89,6 +105,7 @@ final class GbrianSync {
     }
 
     func refreshNames(force: Bool = false) {
+        guard Self.isEnabled else { return }
         if !force, Date().timeIntervalSince(namesLoadedAt) < namesMaxAge { return }
         guard !namesRefreshScheduled else { return }
         namesRefreshScheduled = true
@@ -100,6 +117,7 @@ final class GbrianSync {
     }
 
     func nameMatches(for preedit: String, limit: Int = 4) -> [GbrianNameMatch] {
+        guard Self.isEnabled else { return [] }
         let input = Self.normalizeInput(preedit)
         guard input.count >= 2 else { return [] }
         return Self.match(input: input, people: visiblePeople, limit: limit)
@@ -110,6 +128,7 @@ final class GbrianSync {
     /// mixed = 混拼(全拼前缀/首字母前缀,600-899 分),追加在词候选之后,不顶掉正常打字。
     /// 前缀噪声靠位置控制:混拼命中排在候选尾部,看见了才选。
     func nameMatchesForTyping(for preedit: String) -> (exact: [GbrianNameMatch], mixed: [GbrianNameMatch]) {
+        guard Self.isEnabled else { return ([], []) }
         let input = Self.normalizeInput(preedit)
         guard input.count >= 2, !people.isEmpty else { return ([], []) }
         let all = Self.match(input: input, people: visiblePeople, limit: 4)
@@ -119,7 +138,7 @@ final class GbrianSync {
     }
 
     func recordSelection(input: String, candidate: String) {
-        guard !input.isEmpty, !candidate.isEmpty else { return }
+        guard Self.isEnabled, !input.isEmpty, !candidate.isEmpty else { return }
         start()
         DispatchQueue.main.async { [weak self] in
             self?.scheduleHabitSync()
@@ -157,11 +176,13 @@ final class GbrianSync {
     }
 
     func refreshNamesIfNeeded() {
+        guard Self.isEnabled else { return }
         if Date().timeIntervalSince(namesLoadedAt) < namesMaxAge { return }
         refreshNames(force: true)
     }
 
     func pullHabitsIfNeeded() {
+        guard Self.isEnabled else { return }
         guard Date().timeIntervalSince(lastHabitPullAt) >= 60 else { return }
         lastHabitPullAt = Date()
         queue.async { [weak self] in self?.syncHabitsNow() }
@@ -188,14 +209,24 @@ final class GbrianSync {
         }
     }
 
-    private static func person(from row: PersonRow) -> GbrianName? {
-        let display = cleanName(row.title)
+    static func buildNameEntry(display rawDisplay: String) -> GbrianName? {
+        let display = cleanName(rawDisplay)
         guard display.count >= 2, display.count <= 24 else { return nil }
         let parts = pinyinParts(display)
         guard !parts.fullKeys.isEmpty else { return nil }
         return GbrianName(
             display: display, fullKeys: parts.fullKeys,
             tokens: parts.tokens, initials: parts.initials)
+    }
+
+    static func matchNames(preedit: String, people: [GbrianName], limit: Int) -> [GbrianNameMatch] {
+        let input = normalizeInput(preedit)
+        guard !input.isEmpty, !people.isEmpty else { return [] }
+        return match(input: input, people: people, limit: limit)
+    }
+
+    private static func person(from row: PersonRow) -> GbrianName? {
+        buildNameEntry(display: row.title)
     }
 
     private static func cleanName(_ title: String) -> String {

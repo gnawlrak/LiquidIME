@@ -9,8 +9,12 @@ final class PersonalRanking {
         var isEmpty: Bool { counts.isEmpty && lastChoices.isEmpty && phrases.isEmpty }
     }
 
+    private static var appFolderName: String {
+        Bundle.main.bundleIdentifier == "com.gnawlrak.inputmethod.liquidime" ? "LiquidIME" : "Liquid"
+    }
+
     static let shared = PersonalRanking(fileURL: FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent("Library/Application Support/Liquid/personal-ranking.json"))
+        .appendingPathComponent("Library/Application Support/\(appFolderName)/personal-ranking.json"))
 
     private struct History: Codable {
         var counts: [String: Int] = [:]
@@ -323,6 +327,100 @@ final class PersonalRanking {
         }
         if !rows.isEmpty { save(rows) }
         return !rows.isEmpty
+    }
+
+    func forget(input: String, candidate: String) {
+        guard !input.isEmpty, !candidate.isEmpty else { return }
+        let entry = key(input, candidate)
+        history.counts.removeValue(forKey: entry)
+        timestamps.removeValue(forKey: entry)
+        var rows: [Row] = [
+            Row("count", entry, nil),
+            Row("seen", entry, nil),
+        ]
+        if history.lastChoices[input] == candidate {
+            history.lastChoices.removeValue(forKey: input)
+            rows.append(Row("last", input, nil))
+        }
+        if let host, hostChoices[key(host, input)] == candidate {
+            hostChoices.removeValue(forKey: key(host, input))
+            rows.append(Row("host", key(host, input), nil))
+        }
+        if history.phrases[input] == candidate {
+            history.phrases.removeValue(forKey: input)
+            rows.append(Row("phrase", input, nil))
+        }
+        save(rows)
+        recordRejection(input: input, candidate: candidate)
+    }
+
+    func exportJSONData() throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        return try encoder.encode(history)
+    }
+
+    @discardableResult
+    func importJSONData(_ data: Data, merge mergeExisting: Bool = true) throws -> Int {
+        let decoder = JSONDecoder()
+        let imported: History
+        if let full = try? decoder.decode(History.self, from: data) {
+            imported = full
+        } else {
+            let legacy = try decoder.decode([String: Int].self, from: data)
+            var fallback = History()
+            fallback.counts = legacy
+            imported = fallback
+        }
+        if !mergeExisting {
+            clearAll()
+        }
+        merge(SyncState(counts: imported.counts, lastChoices: imported.lastChoices, phrases: imported.phrases))
+        if let collocations = imported.collocations {
+            var dict = history.collocations ?? [:]
+            var rows: [Row] = []
+            for (prev, inner) in collocations {
+                var target = dict[prev] ?? [:]
+                for (entry, count) in inner {
+                    let capped = min(99, max(0, count))
+                    if capped > (target[entry] ?? 0) {
+                        target[entry] = capped
+                        rows.append(Row("pair", key(prev, entry), String(capped)))
+                    }
+                }
+                dict[prev] = target
+            }
+            history.collocations = dict
+            if !rows.isEmpty { save(rows) }
+        }
+        flush()
+        return history.counts.count
+    }
+
+    func clearAll() {
+        var rows: [Row] = []
+        for k in history.counts.keys { rows.append(Row("count", k, nil)) }
+        for k in history.lastChoices.keys { rows.append(Row("last", k, nil)) }
+        for k in history.phrases.keys { rows.append(Row("phrase", k, nil)) }
+        for k in hostChoices.keys { rows.append(Row("host", k, nil)) }
+        for k in timestamps.keys { rows.append(Row("seen", k, nil)) }
+        for k in rejected.keys { rows.append(Row("reject", k, nil)) }
+        for (prev, inner) in history.collocations ?? [:] {
+            for k in inner.keys { rows.append(Row("pair", key(prev, k), nil)) }
+        }
+        history = History()
+        hostChoices = [:]
+        timestamps = [:]
+        rejected = [:]
+        aliases = [:]
+        englishTerms = [:]
+        if !rows.isEmpty {
+            save(rows)
+        }
+        writer.sync {
+            try? JSONEncoder().encode(History()).write(to: fileURL, options: .atomic)
+        }
+        flush()
     }
 
     private func key(_ input: String, _ candidate: String) -> String {

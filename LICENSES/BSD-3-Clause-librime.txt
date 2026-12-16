@@ -1,0 +1,4 @@
+SPDX-License-Identifier: BSD-3-Clause
+Upstream: https://github.com/rime/librime
+Copyright (c) Rime Authors.
+Redistribution and use in source and binary forms, with or without modification, are permitted under the 3-Clause BSD License bundled with the upstream librime release.

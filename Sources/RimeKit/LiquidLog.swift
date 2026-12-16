@@ -4,8 +4,9 @@ public enum LiquidLog {
     private static let disabled = ProcessInfo.processInfo.environment["LIQUID_DISABLE_LOGS"] == "1"
     private static let queue = DispatchQueue(label: "com.gnawlrak.liquid.log")
     private static let logURL: URL = {
+        let folder = Bundle.main.bundleIdentifier == "com.gnawlrak.inputmethod.liquidime" ? "LiquidIME" : "Liquid"
         let directory = FileManager.default.homeDirectoryForCurrentUser
-            .appendingPathComponent("Library/Logs/Liquid", isDirectory: true)
+            .appendingPathComponent("Library/Logs/\(folder)", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory.appendingPathComponent("ime.log")
     }()
