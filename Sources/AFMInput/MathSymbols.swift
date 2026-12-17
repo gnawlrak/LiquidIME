@@ -37,6 +37,8 @@ enum MathSymbols {
         .init(alias: "tau", symbol: "τ", upper: "Τ"),
         .init(alias: "upsilon", symbol: "υ", upper: "Υ"),
         .init(alias: "phi", symbol: "φ", upper: "Φ"),
+        .init(alias: "fai", symbol: "φ", upper: "Φ"),  // φ 的中文读音
+        .init(alias: "pai", symbol: "π", upper: "Π"),  // π 的中文读音
         .init(alias: "varphi", symbol: "ϕ"),
         .init(alias: "chi", symbol: "χ", upper: "Χ"),
         .init(alias: "psi", symbol: "ψ", upper: "Ψ"),
@@ -132,10 +134,13 @@ enum MathSymbols {
         .init(alias: "+-", symbol: "±"),
     ]
 
+    /// 符号模式空查询的预览:全希腊字母在前 + 常用数学符号,让用户浏览即可见、不必背别名
     private static let defaultAliases = [
-        "pi", "sum", "int", "sqrt", "infty", "pm", "ne", "le",
-        "approx", "in", "alpha", "theta", "lambda", "sigma",
-        "forall", "exists",
+        "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta",
+        "iota", "kappa", "lambda", "mu", "nu", "xi", "omicron", "pi",
+        "rho", "sigma", "tau", "upsilon", "phi", "chi", "psi", "omega",
+        "pm", "times", "div", "degree", "ne", "approx", "sum", "int",
+        "sqrt", "infty", "to", "forall", "exists",
     ]
 
     static func matches(for query: String, limit: Int = 16) -> [MathSymbolMatch] {
@@ -175,5 +180,13 @@ enum MathSymbols {
             if result.count >= limit { break }
         }
         return result
+    }
+
+    /// 普通打字流直打符号:查询与别名精确相等(大小写不敏感)时返回对应符号。
+    /// 调用方(InputController.symbolExtras)要求 ≥3 字母,避免 mu/pi/xi/ni 这类与拼音音节撞码
+    static func exactMatches(for query: String) -> [MathSymbolMatch] {
+        let q = query.lowercased()
+        guard q.count >= 3 else { return [] }
+        return matches(for: q, limit: 8).filter { $0.alias == q }
     }
 }

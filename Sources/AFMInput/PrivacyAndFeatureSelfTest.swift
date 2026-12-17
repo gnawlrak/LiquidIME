@@ -129,6 +129,25 @@ enum PrivacyAndFeatureSelfTest {
         try check(disabledYaml.contains("menu/page_size: 8") && !disabledYaml.contains("fuzz/^n([aeiouv])/l$1/"),
                   "fuzzy disable yaml invalid: \(disabledYaml)")
 
+        // 逐对开关:只开 f↔h 时只写 f/h 规则;默认集合 = 7 对,不含默认关的 f↔h / ong↔un
+        try check(engine.setFuzzyPinyinEnabled(true, userDirectory: isolatedRimeDir, redeploy: false, pairs: ["fh"]),
+                  "enable fh-only fuzzy failed")
+        let fhYaml = try String(contentsOf: customYamlPath, encoding: .utf8)
+        try check(fhYaml.contains("fuzz/^f/h/") && fhYaml.contains("fuzz/^h/f/"),
+                  "fh-only yaml missing f↔h rules: \(fhYaml)")
+        try check(!fhYaml.contains("fuzz/^n([aeiouv])") && !fhYaml.contains("fuzz/ong$/un/"),
+                  "fh-only yaml must not contain other pairs' rules")
+        try check(engine.setFuzzyPinyinEnabled(true, userDirectory: isolatedRimeDir, redeploy: false),
+                  "enable default fuzzy failed")
+        let defaultYaml = try String(contentsOf: customYamlPath, encoding: .utf8)
+        for needle in ["fuzz/^zh([aeiou])/z$1/", "fuzz/^l([aeiouv])/n$1/", "fuzz/ing$/in/"] {
+            try check(defaultYaml.contains(needle), "default fuzzy yaml missing \(needle)")
+        }
+        try check(!defaultYaml.contains("fuzz/^f/h/") && !defaultYaml.contains("fuzz/ong$/un/"),
+                  "default fuzzy yaml must not include off-by-default pairs")
+        try check(UserPrefs.fuzzyPairDefaults == Set(RimeEngine.fuzzyPairDefaultIDs),
+                  "UserPrefs/RimeEngine fuzzy pair defaults disagree")
+
         let deps = DependencyChecker.check()
         try check(deps.rime.librimeLoaded && deps.hasCharMeta && deps.hasLexicon && deps.hasCoreMLModel,
                   "DependencyChecker reported missing bundled resources: \(deps.summaryText)")
@@ -268,6 +287,32 @@ enum PrivacyAndFeatureSelfTest {
         try check(UpdateChecker.isNewer("v0.10.0", than: "0.3.0"), "0.10.0 should be newer than 0.3.0")
         try check(!UpdateChecker.isNewer("v0.3.0", than: "0.3.0"), "v0.3.0 should equal 0.3.0")
         try check(!UpdateChecker.isNewer("0.2.9", than: "0.3.0"), "0.2.9 should not be newer than 0.3.0")
+
+        // 10. CandidateBarMetrics: 超长候选不溢出且短词不意外截断
+        let longItem = CandidateItem(index: 0, text: "上沙发沙发上伏安法多发发声法守法的发大水的发案少", isAI: false)
+        let shortItem = CandidateItem(index: 1, text: "上", isAI: false)
+        try check(
+            CandidateBarMetrics.fittingCount([longItem, shortItem], width: CandidatePanelLayout.preferredWidth, fontSize: 16) == 1,
+            "23-char candidate should only fit 1 item in compact bar"
+        )
+        let shortItems = ["可乐", "快乐", "客来", "刻录"].enumerated().map {
+            CandidateItem(index: $0.offset, text: $0.element, isAI: false)
+        }
+        try check(
+            CandidateBarMetrics.fittingCount(shortItems, width: CandidatePanelLayout.preferredWidth, fontSize: 16) == 4,
+            "4 two-char candidates should all fit in compact bar"
+        )
+        let threeCharItems = ["谁是谁", "事实上", "是搜索", "事实是", "搜索是"].enumerated().map {
+            CandidateItem(index: $0.offset, text: $0.element, isAI: false)
+        }
+        try check(
+            CandidateBarMetrics.fittingCount(threeCharItems, width: CandidatePanelLayout.preferredWidth, fontSize: 16) == 5,
+            "5 three-char candidates should all fit in compact bar"
+        )
+        try check(
+            CandidateBarMetrics.availableWidth(for: 396) < 396 - 4 - 30,
+            "availableWidth must reserve space for divider and chevron"
+        )
 
         print("PASS privacy guard, personal ranking, iCloud sync, names, schema, per-app, scene router, context hotwords, update checker")
     }

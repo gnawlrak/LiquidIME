@@ -12,7 +12,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 DEV_ROOT="$PWD"
 
-VERSION="${1:-0.3.0}"
+VERSION="${1:-0.3.1}"
 EXPORT="/tmp/liquid-release-$VERSION"
 APP_NAME="LiquidIME"
 

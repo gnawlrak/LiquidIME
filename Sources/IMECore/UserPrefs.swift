@@ -8,12 +8,31 @@ public enum UserPrefs {
         UserDefaults.standard.object(forKey: key) as? Bool ?? def
     }
 
-    /// 英文直通模式(Shift 轻点与设置面板均可切;InputController 另有 AFMEnglishMode 直读写,语义一致)
+    /// 英文直通模式【休眠 2026-12-17】——Shift 中英切换已按用户要求删除,Liquid 只保留中文输入;
+    /// 英文改用 CapsLock 切系统输入源(ABC)。属性保留仅为兼容旧设置域里的键,无任何接线
     public static var englishMode: Bool { bool("AFMEnglishMode", default: false) }
     /// 模糊拼音 zh/z、ch/c、sh/s + 前后鼻音(默认开;关 = 只认精确拼音)
     public static var fuzzyPinyin: Bool {
         get { bool("AFMFuzzyPinyin", default: true) }
         set { UserDefaults.standard.set(newValue, forKey: "AFMFuzzyPinyin") }
+    }
+    /// 模糊音逐对开关:启用的模糊对 id 集合(规则行目录在 RimeKit.RimeEngine.fuzzyPairCatalog,
+    /// 两边各自持有一份默认/全量 id,自测保证一致)。默认开 = 平翘舌×3 + n-l + 前后鼻音×3
+    public static let fuzzyPairDefaults: Set<String> = ["zh", "ch", "sh", "nl", "an", "en", "ing"]
+    public static let fuzzyPairIDs: Set<String> = [
+        "zh", "ch", "sh", "nl", "an", "en", "ing", "fh", "rl", "gk", "wanghuang", "ongun",
+    ]
+    public static var fuzzyPairs: Set<String> {
+        get {
+            guard let raw = UserDefaults.standard.stringArray(forKey: "AFMFuzzyPairs") else {
+                return fuzzyPairDefaults
+            }
+            return Set(raw).intersection(fuzzyPairIDs)
+        }
+        set {
+            UserDefaults.standard.set(newValue.intersection(fuzzyPairIDs).sorted(),
+                                      forKey: "AFMFuzzyPairs")
+        }
     }
     /// 中文模式全角标点映射(默认开;关 = 标点半角原样直通)
     public static var fullWidthPunct: Bool {
@@ -30,7 +49,9 @@ public enum UserPrefs {
         get { bool("LiquidSimplification", default: false) }
         set { UserDefaults.standard.set(newValue, forKey: "LiquidSimplification") }
     }
-    /// 按应用记忆中英文状态（默认开）
+    /// 按应用记忆中英文状态【休眠 2026-12-17】——应用级英文切换已随 Shift 中英删除一起拆除
+    /// (updateAppOptions/apply 记录/菜单项/设置行全下线);属性与 preferredAsciiMode 保留为休眠 API,
+    /// PrivacyAndFeatureSelfTest 仍覆盖其存储逻辑
     public static var perAppModeEnabled: Bool {
         get { bool("LiquidPerAppMode", default: true) }
         set { UserDefaults.standard.set(newValue, forKey: "LiquidPerAppMode") }

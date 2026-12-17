@@ -45,6 +45,9 @@ enum PreferenceSelfTest {
         try check(reloaded.suggestions(for: "wxm", limit: 3).contains("王小明"), "initials alias missing")
         try check(reloaded.suggestions(for: "wangxiaoming", limit: 3).contains("王小明"), "full alias missing")
         try check(reloaded.englishTerms["liquid"] == "Liquid", "English term missing")
+        // 英文词条要同时进别名表:回车上屏过两次的专有名词(hermes 类)直打能上候选首位
+        try check(reloaded.suggestions(for: "liquid", limit: 3).contains("Liquid"),
+                  "English term missing from aliases")
 
         reloaded.setHost(nil)
         reloaded.record(input: "nihao", candidate: "拟好", explicit: true)

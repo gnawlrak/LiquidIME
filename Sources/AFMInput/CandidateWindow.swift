@@ -55,22 +55,28 @@ struct CandidatePanelLayout: Equatable {
 
 enum CandidateBarMetrics {
     static let maxItems = 8
-    private static let chevronReserve: CGFloat = 34
+    static let chevronReserve: CGFloat = 34
+
+    static func availableWidth(for panelWidth: CGFloat) -> CGFloat {
+        max(0, panelWidth - 2 * CandidatePanelLayout.insetH - chevronReserve)
+    }
 
     /// 按当前字号估算候选条能完整放下几个词；长词自然少、短词自然多。
     static func fittingCount(_ items: [CandidateItem], width: CGFloat, fontSize: Int,
                              itemLimit: Int = maxItems,
                              cellPadding: CGFloat = 5) -> Int {
         guard !items.isEmpty else { return 0 }
-        let available = max(0, width - 2 * CandidatePanelLayout.insetH - chevronReserve)
+        let available = availableWidth(for: width)
         let numberWidth: CGFloat = items.count > 9 ? 11 : 8
-        let font = NSFont.systemFont(ofSize: CGFloat(fontSize))
+        let regularFont = NSFont.systemFont(ofSize: CGFloat(fontSize), weight: .regular)
+        let boldFont = NSFont.systemFont(ofSize: CGFloat(fontSize), weight: .semibold)
         var used: CGFloat = 0
         var count = 0
         for item in items.prefix(itemLimit) {
+            let font = count == 0 ? boldFont : regularFont
             let textWidth = (item.text as NSString).size(withAttributes: [.font: font]).width
             let next = used + (count == 0 ? 0 : 1)
-                + textWidth + numberWidth + 1 + cellPadding * 2 + 2
+                + textWidth + numberWidth + 2 + cellPadding * 2 + 0.5
             if next > available { break }
             used = next
             count += 1
@@ -543,25 +549,30 @@ struct CandidateBarView: View {
             CandidateBarMetrics.fittingCount(
                 barItems, width: layout.width, fontSize: layout.fontSize,
                 itemLimit: barItemLimit, cellPadding: 5)))
+        let availableWidth = CandidateBarMetrics.availableWidth(for: layout.width)
         let numberWidth: CGFloat = window.count > 9 ? 11 : 8
         let cellPadding: CGFloat = 5
         return HStack(spacing: 1) {
-            ForEach(window) { item in
-                CandidateCell(item: item,
-                              number: "\(item.index + 1)",
-                              active: item.index == barSelectedIndex,
-                              gridCell: false,
-                              showsNumber: true,
-                              numberWidth: numberWidth,
-                              horizontalPadding: cellPadding,
-                              accentColor: accentStore.color,
-                              accentDarkText: accentStore.usesDarkText,
-                              fontSize: layout.fontSize)
-                    .layoutPriority(item.index == barSelectedIndex ? 1 : 0)
-                    .modifier(CandidateMatchedGeometry(
-                        id: item.index, namespace: candidateGeometry, isSource: !expanded))
-                    .onTapGesture { onSelectBar(item.index) }
+            HStack(spacing: 1) {
+                ForEach(window) { item in
+                    CandidateCell(item: item,
+                                  number: "\(item.index + 1)",
+                                  active: item.index == barSelectedIndex,
+                                  gridCell: false,
+                                  showsNumber: true,
+                                  numberWidth: numberWidth,
+                                  horizontalPadding: cellPadding,
+                                  accentColor: accentStore.color,
+                                  accentDarkText: accentStore.usesDarkText,
+                                  fontSize: layout.fontSize)
+                        .layoutPriority(item.index == barSelectedIndex ? 1 : 0)
+                        .modifier(CandidateMatchedGeometry(
+                            id: item.index, namespace: candidateGeometry, isSource: !expanded))
+                        .onTapGesture { onSelectBar(item.index) }
+                }
             }
+            .frame(maxWidth: availableWidth, alignment: .leading)
+            .clipped()
             Spacer(minLength: 0)
             Rectangle()
                 .fill(Color.primary.opacity(0.14))
@@ -657,8 +668,10 @@ private struct CandidateCell: View {
         Group {
             if item.isPlaceholder {
                 Text(item.text)
-                    .font(.system(size: CGFloat(textFontSize)))
+                    .font(.system(size: CGFloat(min(textFontSize, 13))))
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .padding(.horizontal, horizontalPadding)
                     .padding(.vertical, 4)
                     .frame(minWidth: gridCell ? 62 : 0, alignment: .leading)
@@ -685,8 +698,9 @@ private struct CandidateCell: View {
                         .foregroundStyle(active && !ghost
                             ? AnyShapeStyle(accentDarkText ? Color.black : Color.white)
                             : AnyShapeStyle(.primary))
-                        .fixedSize(horizontal: ghost || !gridCell, vertical: true)
+                        .fixedSize(horizontal: ghost, vertical: true)
                         .lineLimit(1)
+                        .truncationMode(.tail)
                 }
                 .padding(.horizontal, horizontalPadding)
                 .padding(.vertical, 4)
@@ -969,9 +983,13 @@ private struct CandidateGridView: View {
 
     private func gridCell(_ item: CandidateItem) -> some View {
         let selected = item.index == selectedIndex
-        let width = CandidateFlowLayout.cellWidth(
-            for: textWidth(item.text), minimumCellWidth: minimumCellWidth,
-            numberSlotWidth: numberSlotWidth)
+        let maxCellWidth = max(80, contentWidth - (grouped ? 54 : 0) - 2)
+        let width = min(
+            CandidateFlowLayout.cellWidth(
+                for: textWidth(item.text), minimumCellWidth: minimumCellWidth,
+                numberSlotWidth: numberSlotWidth),
+            maxCellWidth
+        )
         return HStack(spacing: 1) {
             Text(item.label.map(String.init) ?? " ")
                 .font(.system(size: 10, weight: .semibold))
@@ -1040,6 +1058,7 @@ final class CandidateWindowController: NSObject {
     private var onToggleExpand: () -> Void = {}
     private var lastCaret = NSRect.null
     private var pendingCaret: NSRect?
+    private var replacementAnchor = NSRect.null
     private var lastAnchorClientID = ""
     private var placement: Placement?
     private var reveal: CGFloat = 0
@@ -1211,7 +1230,17 @@ final class CandidateWindowController: NSObject {
         guard identifier != lastAnchorClientID else { return }
         lastAnchorClientID = identifier
         pendingCaret = nil
+        replacementAnchor = .null
         lastCaret = .null
+    }
+
+    /// ⌘A 原地打字替换时锁住当前组词起始锚点，防止 Electron/Chromium
+    /// 在异步重排完成前返回旧串末尾的右偏光标坐标导致候选窗右漂。
+    func beginInPlaceReplacement() {
+        if Self.screen(for: lastCaret) != nil {
+            replacementAnchor = lastCaret
+            pendingCaret = nil
+        }
     }
 
     private static func screen(for caret: NSRect) -> NSScreen? {
@@ -1253,6 +1282,19 @@ final class CandidateWindowController: NSObject {
             pendingCaret = nil
             if previousScreen == nil { lastCaret = .null }
             return
+        }
+        if let anchorScreen = Self.screen(for: replacementAnchor), anchorScreen == currentScreen {
+            if abs(candidate.minX - replacementAnchor.minX) <= 16,
+               abs(candidate.midY - replacementAnchor.midY) <= 32 {
+                replacementAnchor = .null
+            } else if candidate.minX > replacementAnchor.minX + 16,
+                      abs(candidate.midY - replacementAnchor.midY) <= 32 {
+                lastCaret = replacementAnchor
+                pendingCaret = nil
+                return
+            } else {
+                replacementAnchor = .null
+            }
         }
         if currentScreen == previousScreen,
            max(abs(candidate.minX - lastCaret.minX), abs(candidate.midY - lastCaret.midY)) > 400 {
@@ -1336,6 +1378,7 @@ final class CandidateWindowController: NSObject {
         lastSignature = nil
         lastCaret = .null
         pendingCaret = nil
+        replacementAnchor = .null
         lastAnchorClientID = ""
         placement = nil
         stopAnimation()

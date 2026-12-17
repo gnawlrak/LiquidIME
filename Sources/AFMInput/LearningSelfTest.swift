@@ -197,6 +197,24 @@ enum LearningSelfTest {
         try check(rejectedArrange.items.first?.text == "里哈" && rejectedArrange.selected == 0,
                   "rejected default candidate was still followed: \(rejectedArrange.items.map(\.text)) sel=\(rejectedArrange.selected)")
 
+        // 候选条隐藏表情:简拼(原有)与 ≤4 字母的完整短音节(si/shi/san/shen)都隐藏;
+        // 多音节/长输入(zhuang/nihao/jintian)与非拼音保持显示
+        try check(["si", "shen", "sj", "zh"].allSatisfy(InputController.hidesEmoji(for:)),
+                  "emoji should be hidden for short pinyin input")
+        try check(!["zhuang", "nihao", "jintian", "3*14"].contains(where: InputController.hidesEmoji(for:)),
+                  "emoji should stay visible for long or non-pinyin input")
+
+        // 符号直打:≥3 字母别名精确匹配(phi/fai/pai/sum/chi);2 字母(pi/mu)与多音节拼音不注入
+        try check(InputController.symbolExtras(for: "phi") == ["φ"], "phi should map to φ: \(InputController.symbolExtras(for: "phi"))")
+        try check(InputController.symbolExtras(for: "fai") == ["φ"], "fai should map to φ")
+        try check(InputController.symbolExtras(for: "pai") == ["π"], "pai should map to π")
+        try check(InputController.symbolExtras(for: "sum") == ["∑"], "sum should map to ∑")
+        try check(InputController.symbolExtras(for: "chi") == ["χ"], "chi should append χ")
+        try check(InputController.symbolExtras(for: "pi").isEmpty && InputController.symbolExtras(for: "mu").isEmpty,
+                  "2-letter aliases must not inject symbols")
+        try check(InputController.symbolExtras(for: "nihao").isEmpty && InputController.symbolExtras(for: "jintian").isEmpty,
+                  "non-alias pinyin must not inject symbols")
+
         print("PASS 分段只学 duo，保留 dadiandongxi；shi shi 后追加 jie wei 仍能选「史诗」")
         print("PASS 旧记录迁移、改选覆盖、重新载入、网格、异步焦点、失效页位、词组学习、搭配记忆")
     }

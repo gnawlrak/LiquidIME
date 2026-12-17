@@ -330,11 +330,37 @@ public final class RimeEngine: @unchecked Sendable {
         return (try? content.write(to: file, atomically: true, encoding: .utf8)) != nil
     }
 
+    public struct FuzzyPair {
+        public let id: String
+        public let label: String
+        public let lines: [String]
+    }
+
+    /// 模糊音对目录:每对两条 fuzz 规则(双向)。id 与 IMECore.UserPrefs.fuzzyPairIDs 对应;
+    /// 默认开 = 前 7 对(平翘舌×3 / n-l / 前后鼻音×3),与旧版 6 行等价(旧 ([aei]) 类规则按韵母拆开)
+    public static let fuzzyPairCatalog: [FuzzyPair] = [
+        FuzzyPair(id: "zh", label: "zh↔z", lines: ["fuzz/^zh([aeiou])/z$1/", "fuzz/^z([aeiou])/zh$1/"]),
+        FuzzyPair(id: "ch", label: "ch↔c", lines: ["fuzz/^ch([aeiou])/c$1/", "fuzz/^c([aeiou])/ch$1/"]),
+        FuzzyPair(id: "sh", label: "sh↔s", lines: ["fuzz/^sh([aeiou])/s$1/", "fuzz/^s([aeiou])/sh$1/"]),
+        FuzzyPair(id: "nl", label: "n↔l", lines: ["fuzz/^n([aeiouv])/l$1/", "fuzz/^l([aeiouv])/n$1/"]),
+        FuzzyPair(id: "an", label: "an↔ang", lines: ["fuzz/ang$/an/", "fuzz/an$/ang/"]),
+        FuzzyPair(id: "en", label: "en↔eng", lines: ["fuzz/eng$/en/", "fuzz/en$/eng/"]),
+        FuzzyPair(id: "ing", label: "in↔ing", lines: ["fuzz/ing$/in/", "fuzz/in$/ing/"]),
+        FuzzyPair(id: "fh", label: "f↔h", lines: ["fuzz/^f/h/", "fuzz/^h/f/"]),
+        FuzzyPair(id: "rl", label: "r↔l", lines: ["fuzz/^r/l/", "fuzz/^l/r/"]),
+        FuzzyPair(id: "gk", label: "g↔k", lines: ["fuzz/^g/k/", "fuzz/^k/g/"]),
+        FuzzyPair(id: "wanghuang", label: "wang↔huang", lines: ["fuzz/^wang$/huang/", "fuzz/^huang$/wang/"]),
+        FuzzyPair(id: "ongun", label: "ong↔un", lines: ["fuzz/ong$/un/", "fuzz/un$/ong/"]),
+    ]
+    /// 默认开启的模糊对(与 IMECore.UserPrefs.fuzzyPairDefaults 保持一致)
+    public static let fuzzyPairDefaultIDs: [String] = ["zh", "ch", "sh", "nl", "an", "en", "ing"]
+
     @discardableResult
     public func setFuzzyPinyinEnabled(
         _ enabled: Bool,
         userDirectory: URL? = nil,
-        redeploy shouldRedeploy: Bool = true
+        redeploy shouldRedeploy: Bool = true,
+        pairs selectedPairs: [String]? = nil
     ) -> Bool {
         let dir = userDirectory ?? Self.userDirectory()
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -368,18 +394,19 @@ public final class RimeEngine: @unchecked Sendable {
             keptLines = ["patch:", "  menu/page_size: 8"]
         }
         if enabled {
+            let ids = Set(selectedPairs ?? Self.fuzzyPairDefaultIDs)
+            let lines = Self.fuzzyPairCatalog
+                .filter { ids.contains($0.id) }
+                .flatMap(\.lines)
             keptLines.append(contentsOf: [
-                "  \(beginMarker)",
+                "  # liquid-fuzzy-begin",
                 "  engine/filters/@before 0: lua_filter@*liquid_fuzzy",
-                "  speller/algebra/+:",
-                "    - 'fuzz/^([zcs])h([aeiou])/$1$2/'",
-                "    - 'fuzz/^([zcs])([aeiou])/$1h$2/'",
-                "    - 'fuzz/^n([aeiouv])/l$1/'",
-                "    - 'fuzz/^l([aeiouv])/n$1/'",
-                "    - 'fuzz/([aei])ng$/$1n/'",
-                "    - 'fuzz/([aei])n$/$1ng/'",
-                "  \(endMarker)",
             ])
+            if !lines.isEmpty {
+                keptLines.append("  speller/algebra/+:")
+                keptLines.append(contentsOf: lines.map { "    - '\($0)'" })
+            }
+            keptLines.append("  # liquid-fuzzy-end")
         }
         let updated = keptLines.joined(separator: "\n") + "\n"
         guard (try? updated.write(to: file, atomically: true, encoding: .utf8)) != nil else {

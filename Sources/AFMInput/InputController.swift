@@ -97,7 +97,6 @@ final class InputController: IMKInputController {
     private var session: UInt = 0
     private var currentApp = ""
     private var activeSchemaID = RimeEngine.preferredSchema
-    private var lastKnownAsciiMode: Bool?
     private var lastModifiers: NSEvent.ModifierFlags = []
     /// Rime 首次部署期间按下的键：全部吞掉排队，就绪后按顺序重放，避免首字漏进宿主
     private var pendingKeys: [(keycode: UInt32, modifiers: UInt32)] = []
@@ -106,7 +105,6 @@ final class InputController: IMKInputController {
     private var lastPreedit = ""
     private var lastPage = -1
     private var composing = false
-    private var asciiMode = false
     private var symbolMode = false
     private var symbolExpanded = false
     private var symbolBuffer = ""
@@ -276,6 +274,8 @@ final class InputController: IMKInputController {
     private var fmText: String?
     /// 词组学习轨迹:一次组词内分段选择的 (段键→词),整段音节被分段消耗完时学成个人词组
     private var learningSegments: [(key: String, word: String)] = []
+    /// 回车上屏原文的计数:同一纯字母串上屏满 2 次登记为个人词条(防手滑一次就污染首选)
+    private var rawTermCounts: [String: Int] = [:]
     /// 个人搭配记忆:最近一次上屏文本的最后 ≤2 个 CJK 字符(无 CJK 提交不更新)
     private var lastCommittedToken = ""
     private var fmGeneration = 0
@@ -286,6 +286,8 @@ final class InputController: IMKInputController {
     private var lastMarkedCaret = -1
     private var lastMarkedSelStart = -1
     private var lastMarkedSelEnd = -1
+    private var preeditAllSelected = false
+    private var lastMarkedAllSelected = false
 
     // MARK: - 展开网格
 
@@ -368,7 +370,6 @@ final class InputController: IMKInputController {
             applyUserOptions()
             if let app = client?.bundleIdentifier(), !app.isEmpty {
                 currentApp = app
-                updateAppOptions()
             }
             ContextHotwordStore.shared.refresh(
                 hostBundleID: currentApp,
@@ -499,11 +500,6 @@ final class InputController: IMKInputController {
         fmItem.state = UserPrefs.fmEnhance ? .on : .off
         menu.addItem(fmItem)
 
-        let perAppItem = NSMenuItem(title: "按应用记忆中英文", action: #selector(togglePerAppMode(_:)), keyEquivalent: "")
-        perAppItem.target = self
-        perAppItem.state = UserPrefs.perAppModeEnabled ? .on : .off
-        menu.addItem(perAppItem)
-
         menu.addItem(.separator())
         let userDir = NSMenuItem(title: "打开用户目录", action: #selector(openUserDirectory(_:)), keyEquivalent: "")
         userDir.target = self
@@ -600,7 +596,7 @@ final class InputController: IMKInputController {
         let enabled = !UserPrefs.fuzzyPinyin
         UserPrefs.fuzzyPinyin = enabled
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            let ok = RimeEngine.shared.setFuzzyPinyinEnabled(enabled)
+            let ok = RimeEngine.shared.setFuzzyPinyinEnabled(enabled, pairs: Array(UserPrefs.fuzzyPairs))
             DispatchQueue.main.async {
                 if ok {
                     self?.applyUserOptions()
@@ -612,13 +608,6 @@ final class InputController: IMKInputController {
 
     @objc private func toggleFMEnhance(_ sender: Any?) {
         UserPrefs.fmEnhance = !UserPrefs.fmEnhance
-    }
-
-    @objc private func togglePerAppMode(_ sender: Any?) {
-        UserPrefs.perAppModeEnabled = !UserPrefs.perAppModeEnabled
-        if UserPrefs.perAppModeEnabled {
-            updateAppOptions()
-        }
     }
 
     private static var appFolderName: String {
@@ -700,7 +689,6 @@ final class InputController: IMKInputController {
         if let app = client?.bundleIdentifier(), currentApp != app {
             currentApp = app
             AccentStore.shared.update(bundleIdentifier: app)
-            updateAppOptions()
         }
 
         if symbolMode {
@@ -719,6 +707,25 @@ final class InputController: IMKInputController {
         case .flagsChanged:
             return handleFlagsChanged(event, modifiers: modifiers)
         case .keyDown:
+            if composing, !preedit.isEmpty, isSelectAllShortcut(event, modifiers: modifiers) {
+                selectAllPreedit()
+                return true
+            }
+            if preeditAllSelected {
+                if !composing || preedit.isEmpty {
+                    preeditAllSelected = false
+                } else if modifiers.contains(.command) {
+                    clearPreeditAllSelection()
+                    return false
+                } else if event.keyCode == 51 || event.keyCode == 117 || event.keyCode == 53 {
+                    cancelCurrentComposition()
+                    return true
+                } else if isPrintableReplacementKey(event, modifiers: modifiers) {
+                    return replaceAllSelectedPreedit(with: event)
+                } else {
+                    clearPreeditAllSelection()
+                }
+            }
             if modifiers.contains(.command) { return false }
             if Self.capsLockSwitchesInputSource(),
                !composing, preedit.isEmpty, !expanded, !nameMode, !namePeekMode, !symbolMode,
@@ -808,6 +815,97 @@ final class InputController: IMKInputController {
         let handled = processKey(mapped.keycode, modifiers: mapped.modifiers)
         DebugLog.log("key kc=\(event.keyCode) handled=\(handled) preedit='\(preedit)'")
         return handled
+    }
+
+    private func isSelectAllShortcut(_ event: NSEvent, modifiers: NSEvent.ModifierFlags) -> Bool {
+        let relevant = modifiers.intersection([.command, .option, .control, .shift])
+        guard relevant == .command else { return false }
+        return event.charactersIgnoringModifiers?.lowercased() == "a" || event.keyCode == 0
+    }
+
+    private func isPrintableReplacementKey(_ event: NSEvent, modifiers: NSEvent.ModifierFlags) -> Bool {
+        guard modifiers.intersection([.command, .control, .option]).isEmpty else { return false }
+        let navigationOrControlCodes: Set<UInt16> = [36, 48, 49, 51, 53, 76, 117, 123, 124, 125, 126]
+        guard !navigationOrControlCodes.contains(event.keyCode),
+              let chars = event.characters, chars.count == 1,
+              let scalar = chars.unicodeScalars.first else {
+            return false
+        }
+        return scalar.value >= 0x21 && scalar.value <= 0x7E
+    }
+
+    private func selectAllPreedit() {
+        if expanded {
+            expanded = false
+        }
+        preeditAllSelected = true
+        if let snapshot {
+            showMarkedText(snapshot)
+        }
+        renderBar()
+        DebugLog.log("全选预编辑 preedit='\(preedit)'")
+    }
+
+    private func clearPreeditAllSelection() {
+        guard preeditAllSelected else { return }
+        preeditAllSelected = false
+        if let snapshot {
+            showMarkedText(snapshot)
+        }
+        renderBar()
+    }
+
+    /// ⌘A 后直接打字替换：原子替换 marked text 并锁定起始锚点，避免清空重插导致 Electron 返回右漂坐标
+    private func replaceAllSelectedPreedit(with event: NSEvent) -> Bool {
+        guard session != 0 else { return false }
+        candidateWindow.beginInPlaceReplacement()
+        RimeEngine.shared.clear(session)
+        lastMarkedText = ""
+        lastMarkedCaret = -1
+        lastMarkedSelStart = -1
+        lastMarkedSelEnd = -1
+        lastMarkedAllSelected = false
+        preeditAllSelected = false
+        resetCompositionStateWithoutHiding()
+        let handled = handleRimeKey(event)
+        if !handled || !composing {
+            clearMarkedText()
+            resetComposition()
+        }
+        return handled
+    }
+
+    private func resetCompositionStateWithoutHiding() {
+        if namePeekMode { exitNamePeek(restore: false) }
+        nameGridExpanded = false
+        namePeekTimer?.cancel()
+        namePeekTimer = nil
+        namePeekPreedit = ""
+        namePeekMatches = []
+        namePeekSelection = 0
+        preedit = ""
+        lastPreedit = ""
+        composing = false
+        displayed = []
+        snapshot = nil
+        expanded = false
+        gridRaw = []
+        gridFlat = []
+        gridSelected = 0
+        gridSelectionTouched = false
+        gridCategory = .frequency
+        barCandidates = []
+        barSelection = 0
+        barSelectionManual = false
+        mixedCandidates = []
+        prefixCandidates = []
+        poolPreedit = ""
+        candidatePool = []
+        pageBoosts = []
+        cancelCandidateRequests()
+        fmText = nil
+        learningSegments = []
+        dropletModel.reset()
     }
 
     // MARK: - 人名模式（⌥N）
@@ -1460,7 +1558,15 @@ final class InputController: IMKInputController {
 
     private func handleSymbolKey(_ event: NSEvent) -> Bool {
         let modifiers = event.modifierFlags
-        if modifiers.contains(.command) || modifiers.contains(.control) || modifiers.contains(.option) {
+        if modifiers.contains(.command) || modifiers.contains(.control) {
+            return true
+        }
+        // ⌥\ 再按一次 = 退出符号模式(否则模式内按 ⌥\ 会被下面的 option 吞键规则吃掉,像卡死)
+        if event.keyCode == 42, modifiers.contains(.option) {
+            endSymbolMode()
+            return true
+        }
+        if modifiers.contains(.option) {
             return true
         }
         let keyCode = Int(event.keyCode)
@@ -1627,7 +1733,7 @@ final class InputController: IMKInputController {
 
     private func commitSymbol(_ index: Int? = nil) {
         if symbolResults.isEmpty {
-            insertText("\\" + symbolBuffer)
+            // 空结果(如随手打的 v/x 等无匹配查询):直接退出,不把 "\buffer" 垃圾塞进文档
             endSymbolMode()
             return
         }
@@ -1942,7 +2048,7 @@ final class InputController: IMKInputController {
             prefixCandidates: prefixCandidates,
             previous: previous,
             preserveFocus: barSelectionManual || keepingFocus,
-            hideEmoji: isShortInput(preedit) || (UserPrefs.sceneRoutingEnabled && activeScene.suppressEmojiOnNormalInput)
+            hideEmoji: Self.hidesEmoji(for: preedit) || (UserPrefs.sceneRoutingEnabled && activeScene.suppressEmojiOnNormalInput)
         )
         // 上下文热词（窗口标题/可见文本 + 剪贴板）：纯内存、受 PrivacyGuard 保护；
         // 绝不顶掉 Rime/个人学习首选 #1，插在 min(1, merged.count) 位置
@@ -2006,6 +2112,17 @@ final class InputController: IMKInputController {
             }
             merged += mixedItems
         }
+        // 符号直打:输入与符号别名精确相等(≥3 字母,如 phi/fai/pai/alpha/sum)时把符号追加到
+        // 候选尾部——不用记 ⌥\ 快捷键,直接打读音/别名就能上屏(Sogou/微信输入法同款习惯)
+        if Self.isPurePinyin(preedit), !barSelectionManual {
+            let claimed = Set(merged.map(\.text))
+            merged += Self.symbolExtras(for: preedit)
+                .filter { !claimed.contains($0) }
+                .map { symbol in
+                    BarCandidate(text: symbol, rime: nil, isAI: false,
+                                 extra: ExtraSuggestion(display: symbol, commit: symbol, consumeSyllables: 0))
+                }
+        }
         barCandidates = merged
         barSelection = min(mergedSelection, max(0, merged.count - 1))
     }
@@ -2050,6 +2167,24 @@ final class InputController: IMKInputController {
     private func isShortInput(_ preedit: String) -> Bool {
         guard Self.isPurePinyin(preedit) else { return false }
         return PinyinIntent(preedit).needsPool
+    }
+
+    /// 普通打字流的符号直打候选:纯字母且 ≥3 字母、与符号别名精确相等(见 MathSymbols.exactMatches)。
+    /// Rime 无候选时(如 phi/fai)候选条也能凭它渲染
+    static func symbolExtras(for preedit: String) -> [String] {
+        guard isPurePinyin(preedit) else { return [] }
+        let letters = preedit.lowercased()
+        guard letters.allSatisfy(\.isLetter) else { return [] }
+        return MathSymbols.exactMatches(for: letters).map(\.symbol)
+    }
+
+    /// 候选条是否隐藏表情候选(表情仍在网格「表情」分类):简拼态,或 ≤4 字母的完整短音节
+    /// (si/shi/san/shen——单音节时第一页 8 格里 emoji 常占 1-2 格);多音节长输入不隐藏
+    static func hidesEmoji(for preedit: String) -> Bool {
+        guard isPurePinyin(preedit) else { return false }
+        let intent = PinyinIntent(preedit)
+        if intent.needsPool { return true }
+        return !intent.abbreviated && PersonalRanking.pendingPinyin(preedit).count <= 4
     }
 
     private static func isPurePinyin(_ preedit: String) -> Bool {
@@ -2116,20 +2251,6 @@ final class InputController: IMKInputController {
         RimeEngine.shared.setOption(session, "simplification", UserPrefs.simplification)
     }
 
-    private func updateAppOptions() {
-        guard session != 0, !composing, UserPrefs.perAppModeEnabled else { return }
-        if let desiredAscii = UserPrefs.preferredAsciiMode(for: currentApp) {
-            let currentAscii = RimeEngine.shared.getOption(session, "ascii_mode")
-            if currentAscii != desiredAscii {
-                RimeEngine.shared.setOption(session, "ascii_mode", desiredAscii)
-                asciiMode = desiredAscii
-                lastKnownAsciiMode = desiredAscii
-            } else {
-                lastKnownAsciiMode = currentAscii
-            }
-        }
-    }
-
     private func processKey(_ keycode: UInt32, modifiers: UInt32) -> Bool {
         guard session != 0 else { return false }
         if keycode == 32, barSelectionManual, let selected = barCandidates.indices.contains(selectedBarIndex())
@@ -2187,6 +2308,7 @@ final class InputController: IMKInputController {
             pageBoosts = []
             cancelCandidateRequests()
             fmText = nil
+            preeditAllSelected = false
             lastPreedit = snap.preedit
         }
         let pageChanged = snap.page != lastPage
@@ -2199,12 +2321,6 @@ final class InputController: IMKInputController {
         snapshot = snap
         preedit = snap.preedit
         composing = snap.isComposing && !snap.preedit.isEmpty
-        if UserPrefs.perAppModeEnabled, !currentApp.isEmpty,
-           let previousAscii = lastKnownAsciiMode, previousAscii != snap.isAsciiMode {
-            UserPrefs.recordAppAsciiMode(snap.isAsciiMode, for: currentApp)
-        }
-        lastKnownAsciiMode = snap.isAsciiMode
-        asciiMode = snap.isAsciiMode
         displayed = snap.candidates
         rimeHighlighted = snap.highlighted
         rimeHighlightedText = snap.candidates.indices.contains(snap.highlighted)
@@ -2240,7 +2356,7 @@ final class InputController: IMKInputController {
         showMarkedText(snap)
         if expanded {
             renderGrid()
-        } else if !displayed.isEmpty {
+        } else if !displayed.isEmpty || !barCandidates.isEmpty {
             renderBar()
             if allowFM {
                 scheduleFMPrediction(snap)
@@ -2264,13 +2380,15 @@ final class InputController: IMKInputController {
         // 候选列表刷新（尤其 AFM 异步结果）不应重复 setMarkedText：重复调用会让宿主
         // 重算 marked range，表现为光标/候选位置抖动，甚至把输入框滚一下。
         if snap.preedit == lastMarkedText, caret == lastMarkedCaret,
-           selStart == lastMarkedSelStart, selEnd == lastMarkedSelEnd {
+           selStart == lastMarkedSelStart, selEnd == lastMarkedSelEnd,
+           preeditAllSelected == lastMarkedAllSelected {
             return
         }
         lastMarkedText = snap.preedit
         lastMarkedCaret = caret
         lastMarkedSelStart = selStart
         lastMarkedSelEnd = selEnd
+        lastMarkedAllSelected = preeditAllSelected
 
         let attr = NSMutableAttributedString(string: snap.preedit)
         let whole = NSRange(location: 0, length: attr.length)
@@ -2295,9 +2413,20 @@ final class InputController: IMKInputController {
             }
         }
 
+        let selectionRange: NSRange
+        if preeditAllSelected {
+            attr.addAttributes([
+                .backgroundColor: NSColor.selectedTextBackgroundColor,
+                .foregroundColor: NSColor.selectedTextColor
+            ], range: whole)
+            selectionRange = whole
+        } else {
+            selectionRange = NSRange(location: min(caret, attr.length), length: 0)
+        }
+
         client.setMarkedText(
             attr,
-            selectionRange: NSRange(location: min(caret, attr.length), length: 0),
+            selectionRange: selectionRange,
             replacementRange: NSRange(location: NSNotFound, length: 0))
     }
 
@@ -2307,6 +2436,7 @@ final class InputController: IMKInputController {
         lastMarkedCaret = -1
         lastMarkedSelStart = -1
         lastMarkedSelEnd = -1
+        lastMarkedAllSelected = false
         guard hadMarkedText else { return }
         client?.setMarkedText(
             NSAttributedString(),
@@ -2333,12 +2463,24 @@ final class InputController: IMKInputController {
             hideCandidates()
             return
         }
-        let barItems = barCandidateItems()
-        let selected = selectedBarIndex()
+        let barItems: [CandidateItem]
+        let barSelected: Int
+        if preeditAllSelected {
+            barItems = [CandidateItem(
+                index: 0,
+                text: "已全选 · ⌫ 删除 / 直接输入替换",
+                isAI: false,
+                isPlaceholder: true
+            )]
+            barSelected = -1
+        } else {
+            barItems = barCandidateItems()
+            barSelected = min(selectedBarIndex(), max(0, barItems.count - 1))
+        }
         let caret = Self.caretRect(client)
         candidateWindow.show(
             barItems: barItems,
-            barSelectedIndex: min(selected, max(0, barItems.count - 1)),
+            barSelectedIndex: barSelected,
             gridItems: [],
             gridSelectedIndex: -1,
             expanded: false,
@@ -2358,7 +2500,7 @@ final class InputController: IMKInputController {
             onToggleExpand: { [weak self] in
                 self?.expandGrid()
             })
-        DebugLog.log("候选条 preedit='\(snap.preedit)' \(barItems.map { $0.text }.joined(separator: "|")) sel=\(selected)")
+        DebugLog.log("候选条 preedit='\(snap.preedit)' \(barItems.map { $0.text }.joined(separator: "|")) sel=\(barSelected)")
     }
 
     private func renderGrid() {
@@ -2736,6 +2878,17 @@ final class InputController: IMKInputController {
         let raw = RimeEngine.shared.getInput(session) ?? preedit
         if !raw.isEmpty {
             insertText(raw)
+            // 专有名词记忆:回车上屏的纯字母原文(hermes 这类词库没有的词)满 2 次登记为
+            // 个人词条——此前这条路完全绕过学习,输 n 次也记不住。explicit record →
+            // englishTerms + 别名 + lastChoice,之后直打经 personal leader 置顶
+            let letters = raw.lowercased()
+            if (2...24).contains(letters.count), letters.allSatisfy({ $0.isASCII && $0.isLetter }) {
+                let count = (rawTermCounts[letters] ?? 0) + 1
+                rawTermCounts[letters] = count
+                if count >= 2 {
+                    recordSelection(raw, input: letters, explicit: true)
+                }
+            }
         }
         RimeEngine.shared.clear(session)
         clearMarkedText()
@@ -2772,6 +2925,7 @@ final class InputController: IMKInputController {
         barCandidates = []
         barSelection = 0
         barSelectionManual = false
+        preeditAllSelected = false
         mixedCandidates = []
         prefixCandidates = []
         poolPreedit = ""
@@ -3148,6 +3302,8 @@ final class InputController: IMKInputController {
         lastMarkedCaret = -1
         lastMarkedSelStart = -1
         lastMarkedSelEnd = -1
+        lastMarkedAllSelected = false
+        preeditAllSelected = false
         client?.insertText(text, replacementRange: NSRange(location: NSNotFound, length: 0))
         // 个人搭配记忆:prev 词 = 提交文本最后 ≤2 个 CJK 字符(纯标点/拉丁提交不更新)
         let cjk = text.filter { c in

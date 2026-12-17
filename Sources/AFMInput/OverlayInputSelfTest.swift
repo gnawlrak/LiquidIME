@@ -16,6 +16,7 @@ enum OverlayInputSelfTest {
         var commits: [String] = []
         var caretReads = 0
         var setMarkedCount = 0
+        var lastSelectionRange = NSRange(location: 0, length: 0)
 
         init(identifier: String, caret: NSRect) {
             self.identifier = identifier
@@ -29,6 +30,7 @@ enum OverlayInputSelfTest {
         func insertText(_ value: Any?, replacementRange: NSRange) { commits.append(text(value)); marked = "" }
         func setMarkedText(_ value: Any?, selectionRange: NSRange, replacementRange: NSRange) {
             marked = text(value)
+            lastSelectionRange = selectionRange
             setMarkedCount += 1
         }
         func attributes(forCharacterIndex index: Int, lineHeightRectangle: UnsafeMutablePointer<NSRect>?) -> [AnyHashable: Any]? {
@@ -150,11 +152,11 @@ enum OverlayInputSelfTest {
         let originalCapsSwitch = InputController.capsLockSwitchesInputSource
         defer { InputController.capsLockSwitchesInputSource = originalCapsSwitch }
 
-        func flagsChanged(_ controller: InputController, _ client: Client, flags: NSEvent.ModifierFlags) {
+        func flagsChanged(_ controller: InputController, _ client: Client, flags: NSEvent.ModifierFlags, keyCode: UInt16 = 57) {
             if let event = NSEvent.keyEvent(
                 with: .flagsChanged, location: .zero, modifierFlags: flags, timestamp: 0,
                 windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
-                isARepeat: false, keyCode: 57
+                isARepeat: false, keyCode: keyCode
             ) {
                 _ = controller.handle(event, client: client)
             }
@@ -202,6 +204,58 @@ enum OverlayInputSelfTest {
         guard overlay.commits.last == "nihao", overlay.marked.isEmpty else {
             throw Failure(message: "Case C stranded composition not committed: commits=\(overlay.commits) marked='\(overlay.marked)'")
         }
+
+        // Case D: 组词中输入 ⌘A 全选预编辑，松开 ⌘ 后仍保持全选，按 ⌫ 一键清空
+        let commitsBeforeCmdA = overlay.commits.count
+        overlayController.activateServer(overlay)
+        try typeNihao()
+        guard key(overlayController, overlay, "a", 0, flags: .command),
+              overlay.lastSelectionRange == NSRange(location: 0, length: overlay.marked.utf16.count) else {
+            throw Failure(message: "Case D ⌘A did not select full preedit: range=\(overlay.lastSelectionRange) marked='\(overlay.marked)'")
+        }
+        flagsChanged(overlayController, overlay, flags: [], keyCode: 55)
+        guard overlay.lastSelectionRange == NSRange(location: 0, length: overlay.marked.utf16.count),
+              key(overlayController, overlay, "\u{7F}", 51),
+              overlay.marked.isEmpty,
+              overlay.commits.count == commitsBeforeCmdA else {
+            throw Failure(message: "Case D ⌘A + ⌫ did not clear composition: marked='\(overlay.marked)' commits=\(overlay.commits)")
+        }
+
+        // Case E: 组词中 ⌘A 后直接输入可打印字符，替换整个预编辑且不因陈旧右偏光标漂移
+        try typeNihao()
+        guard let panelBeforeReplace = NSApp.windows.first(where: { $0 is NSPanel && $0.isVisible && $0.screen == screen }) else {
+            throw Failure(message: "Case E panel missing before ⌘A")
+        }
+        let originXBeforeReplace = panelBeforeReplace.frame.minX
+        guard key(overlayController, overlay, "a", 0, flags: .command) else {
+            throw Failure(message: "Case E ⌘A failed")
+        }
+        overlay.alternateCaret = caret.offsetBy(dx: 145, dy: 0)
+        let markedBeforeReplace = overlay.setMarkedCount
+        guard key(overlayController, overlay, "w", 13),
+              overlay.marked == "w",
+              overlay.setMarkedCount == markedBeforeReplace + 1,
+              panelBeforeReplace.frame.minX == originXBeforeReplace else {
+            throw Failure(message: "Case E ⌘A + printable replacement failed or drifted: marked='\(overlay.marked)' minX=\(panelBeforeReplace.frame.minX) expected=\(originXBeforeReplace)")
+        }
+        overlay.alternateCaret = nil
+        _ = key(overlayController, overlay, "\u{1B}", 53)
+
+        // Case F: 组词中 ⌘A 后按 ← 取消全选高亮而不删除内容
+        try typeNihao()
+        guard key(overlayController, overlay, "a", 0, flags: .command),
+              key(overlayController, overlay, "", 123),
+              overlay.lastSelectionRange.length == 0,
+              overlay.marked.replacingOccurrences(of: " ", with: "") == "nihao" else {
+            throw Failure(message: "Case F ⌘A + ← failed: range=\(overlay.lastSelectionRange) marked='\(overlay.marked)'")
+        }
+        _ = key(overlayController, overlay, "\u{1B}", 53)
+
+        // Case G: 非组词态按 ⌘A 透传给宿主应用
+        guard overlay.marked.isEmpty, !key(overlayController, overlay, "a", 0, flags: .command) else {
+            throw Failure(message: "Case G non-composing ⌘A should pass through to host")
+        }
+        overlayController.deactivateServer(overlay)
 
         print("PASS: non-frontmost IMK client: nihao → 你好; Command-Space passed through; delayed suggestions and deactivation did not disturb the next client")
     }

@@ -747,10 +747,14 @@ if cliArgs.count > 1, cliArgs[1] == "--preview" {
 if cliArgs.count > 1, cliArgs[1] == "--render-ui" {
     let expanded = cliArgs.contains("--expanded")
     let nameGrid = cliArgs.contains("--name-grid")
+    let longMode = cliArgs.contains("--long")
     let outPath = cliArgs.last.flatMap { $0.hasSuffix(".png") ? $0 : nil }
         ?? "/tmp/liquid-candidate.png"
-    let texts = ["你好", "世界", "液态玻璃", "原生", "输入法", "雾凇拼音",
+    var texts = ["你好", "世界", "液态玻璃", "原生", "输入法", "雾凇拼音",
                  "今天天气真不错", "明天", "晚安", "测试", "候选", "网格"]
+    if longMode {
+        texts[0] = "上沙发沙发上伏安法多发发声法守法的发大水的发案少"
+    }
     let count = expanded ? 30 : 5
     let activeRow = 0
     let items = (0..<count).map { i -> CandidateItem in

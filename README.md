@@ -18,7 +18,7 @@ macOS 原生中文输入法：基于 **librime + 雾凇拼音（rime-ice）** �
 ## 快速构建与自测
 ```zsh
 swift build -c release --product afm-input
-zsh scripts/release_export.sh 0.3.0
+zsh scripts/release_export.sh 0.3.1
 build/release/LiquidIME.app/Contents/MacOS/LiquidInput --privacy-selftest
 build/release/LiquidIME.app/Contents/MacOS/LiquidInput --preference-selftest
 build/release/LiquidIME.app/Contents/MacOS/LiquidInput --decoder-selftest

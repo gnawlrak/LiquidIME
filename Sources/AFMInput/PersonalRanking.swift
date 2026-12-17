@@ -110,7 +110,10 @@ final class PersonalRanking {
         if (2...24).contains(input.count), candidate.lowercased() == input,
            candidate.utf8.allSatisfy({ (65...90).contains($0) || (97...122).contains($0) }) {
             englishTerms[input] = candidate
-            return [Row("english", input, candidate)]
+            // 英文词条同时进别名表:hermes 这类词库没有的专有名词,回车上屏两次后
+            // 直打能经 personalCandidates 置顶,而不是只在解码器补位
+            aliases[input, default: []].insert(candidate)
+            return [Row("english", input, candidate), Row("alias", key(input, candidate), candidate)]
         }
         guard (2...12).contains(candidate.count), candidate.unicodeScalars.allSatisfy(\.properties.isIdeographic),
               let latin = candidate.applyingTransform(.mandarinToLatin, reverse: false)?

@@ -59,9 +59,9 @@ private struct CloudSettingsView: View {
     @State private var fontSize = UserPrefs.candidateFontSize
     @State private var fullWidthPunct = UserPrefs.fullWidthPunct
     @State private var fuzzyPinyin = UserPrefs.fuzzyPinyin
+    @State private var fuzzyPairs = UserPrefs.fuzzyPairs
     @State private var simplification = UserPrefs.simplification
     @State private var fmEnhance = UserPrefs.fmEnhance
-    @State private var perAppMode = UserPrefs.perAppModeEnabled
     @State private var sceneRouting = UserPrefs.sceneRoutingEnabled
     @State private var generalStatus = ""
 
@@ -149,12 +149,32 @@ private struct CloudSettingsView: View {
                         UserPrefs.fuzzyPinyin = newValue
                         generalStatus = "正在更新模糊音配置并重新部署 Rime…"
                         DispatchQueue.global(qos: .userInitiated).async {
-                            let ok = RimeEngine.shared.setFuzzyPinyinEnabled(newValue)
+                            let ok = RimeEngine.shared.setFuzzyPinyinEnabled(
+                                newValue, pairs: Array(UserPrefs.fuzzyPairs))
                             DispatchQueue.main.async {
                                 generalStatus = ok ? "模糊音已\(newValue ? "开启" : "关闭")。" : "模糊音配置写入失败。"
                             }
                         }
                     }
+                if fuzzyPinyin {
+                    ForEach(RimeEngine.fuzzyPairCatalog, id: \.id) { pair in
+                        Toggle("　　\(pair.label)", isOn: Binding(
+                            get: { fuzzyPairs.contains(pair.id) },
+                            set: { on in
+                                var updated = fuzzyPairs
+                                if on { updated.insert(pair.id) } else { updated.remove(pair.id) }
+                                fuzzyPairs = updated
+                                UserPrefs.fuzzyPairs = updated
+                                generalStatus = "正在更新模糊音配置并重新部署 Rime…"
+                                DispatchQueue.global(qos: .userInitiated).async {
+                                    let ok = RimeEngine.shared.setFuzzyPinyinEnabled(true, pairs: Array(updated))
+                                    DispatchQueue.main.async {
+                                        generalStatus = ok ? "模糊音对已更新。" : "模糊音配置写入失败。"
+                                    }
+                                }
+                            }))
+                    }
+                }
                 Toggle("繁體输出 (traditionalization)", isOn: $simplification)
                     .onChange(of: simplification) { _, newValue in
                         UserPrefs.simplification = newValue
@@ -162,10 +182,6 @@ private struct CloudSettingsView: View {
                 Toggle("AI 候选与整句增强", isOn: $fmEnhance)
                     .onChange(of: fmEnhance) { _, newValue in
                         UserPrefs.fmEnhance = newValue
-                    }
-                Toggle("按应用记忆中英文状态", isOn: $perAppMode)
-                    .onChange(of: perAppMode) { _, newValue in
-                        UserPrefs.perAppModeEnabled = newValue
                     }
                 Toggle("场景化路由（按编程/聊天/文档自动调节）", isOn: $sceneRouting)
                     .onChange(of: sceneRouting) { _, newValue in

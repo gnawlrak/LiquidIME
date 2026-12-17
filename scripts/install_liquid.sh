@@ -21,6 +21,15 @@ if [[ ! -e "$RIME_DIR/rime_ice.custom.yaml" ]]; then
         sed -e '/^  grammar\//d' -e '/^  translator\/contextual_suggestions:/d' "$PWD/Data/rime_ice.custom.yaml" | tee -a "$RIME_DIR/rime_ice.custom.yaml" >/dev/null
     fi
 fi
+# 自定义短语:用户目录的 custom_phrase.txt 会整体遮蔽 Squirrel 共享目录那份——少了雾凇自带的
+# 超级简拼(u→有、i→一、ig→一个、umu→有没有…),这些简拼在 Liquid 里就失效。缺文件则整份拷贝;
+# 已有文件缺「噷 hm」签名行则只追加模板里从该行起的雾凇块,保留用户自己的条目(幂等)
+CP_DST="$RIME_DIR/custom_phrase.txt"
+if [[ ! -e "$CP_DST" ]]; then
+    cp "$PWD/Data/custom_phrase.txt" "$CP_DST"
+elif ! grep -q $'^噷\thm$' "$CP_DST"; then
+    sed -n $'/^噷\thm$/,$p' "$PWD/Data/custom_phrase.txt" >> "$CP_DST"
+fi
 
 osascript -e "do shell script \"/bin/mkdir -p '/tmp/liquid-app-backup' && '$LSREGISTER' -u '$DEST' 2>/dev/null || true; /bin/mv '$DEST' '$BACKUP' 2>/dev/null || true; '$LSREGISTER' -u '$BACKUP' 2>/dev/null || true; /usr/bin/ditto '$SRC' '$DEST' && /usr/sbin/chown -R root:wheel '$DEST'\" with administrator privileges"
 
