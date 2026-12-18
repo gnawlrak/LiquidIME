@@ -1,6 +1,6 @@
 cask "liquidime" do
-  version "0.3.1"
-  sha256 "d8fbfe259072202473d4c1a67128ce7a947e7453863346d769f3565de5999b6a"
+  version "0.3.2"
+  sha256 "a3b7d4ccc991ac53d87244044f76ecc7e492dabd9222fc5c30ff63b48d8ddad3"
 
   url "https://github.com/gnawlrak/LiquidIME/releases/download/v#{version}/LiquidIME-#{version}.dmg"
   name "LiquidIME"

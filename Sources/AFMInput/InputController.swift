@@ -842,7 +842,7 @@ final class InputController: IMKInputController {
         if let snapshot {
             showMarkedText(snapshot)
         }
-        renderBar()
+        renderBar(refreshAnchor: false)
         DebugLog.log("全选预编辑 preedit='\(preedit)'")
     }
 
@@ -852,7 +852,7 @@ final class InputController: IMKInputController {
         if let snapshot {
             showMarkedText(snapshot)
         }
-        renderBar()
+        renderBar(refreshAnchor: false)
     }
 
     /// ⌘A 后直接打字替换：原子替换 marked text 并锁定起始锚点，避免清空重插导致 Electron 返回右漂坐标
@@ -1825,7 +1825,7 @@ final class InputController: IMKInputController {
                     PersonalRanking.shared.forget(input: key, candidate: text)
                     DebugLog.log("忘词 key='\(key)' text='\(text)'")
                     rebuildBarCandidates(keepingFocus: false)
-                    renderBar()
+                    renderBar(refreshAnchor: false)
                 }
             }
             return true
@@ -1843,7 +1843,7 @@ final class InputController: IMKInputController {
             if pos > 0 {
                 barSelection = pos - 1
                 barSelectionManual = true
-                renderBar()
+                renderBar(refreshAnchor: false)
                 return true
             }
             _ = moveCaret(left: true)
@@ -1861,7 +1861,7 @@ final class InputController: IMKInputController {
             if pos + 1 < min(visible, barCandidates.count) {
                 barSelection = pos + 1
                 barSelectionManual = true
-                renderBar()
+                renderBar(refreshAnchor: false)
                 return true
             }
             expandGrid()
@@ -1906,7 +1906,7 @@ final class InputController: IMKInputController {
                     DebugLog.log("网格忘词 key='\(key)' text='\(text)'")
                     rebuildBarCandidates(keepingFocus: false)
                     rebuildGrid(selectingID: nil)
-                    renderGrid()
+                    renderGrid(refreshAnchor: false)
                 }
             }
             return true
@@ -1918,22 +1918,22 @@ final class InputController: IMKInputController {
             if position.col > 0, let currentRow = row(rows, position.row) {
                 gridSelected = currentRow[position.col - 1]
                 gridSelectionTouched = true
-                renderGrid()
+                renderGrid(refreshAnchor: false)
             } else if position.row > 0, let prev = row(rows, position.row - 1)?.last {
                 gridSelected = prev
                 gridSelectionTouched = true
-                renderGrid()
+                renderGrid(refreshAnchor: false)
             }
             return true
         case 124:
             if let currentRow = row(rows, position.row), position.col + 1 < currentRow.count {
                 gridSelected = currentRow[position.col + 1]
                 gridSelectionTouched = true
-                renderGrid()
+                renderGrid(refreshAnchor: false)
             } else if let next = row(rows, position.row + 1)?.first {
                 gridSelected = next
                 gridSelectionTouched = true
-                renderGrid()
+                renderGrid(refreshAnchor: false)
             }
             return true
         case 125:
@@ -1941,7 +1941,7 @@ final class InputController: IMKInputController {
                 gridSelected = nextRow[min(position.col, nextRow.count - 1)]
                 gridSelectionTouched = true
                 DebugLog.log("网格 ↓ selected=\(gridSelected) row=\(position.row + 1)")
-                renderGrid()
+                renderGrid(refreshAnchor: false)
             }
             return true
         case 126:
@@ -1949,7 +1949,7 @@ final class InputController: IMKInputController {
                 gridSelected = prevRow[min(position.col, prevRow.count - 1)]
                 gridSelectionTouched = true
                 DebugLog.log("网格 ↑ selected=\(gridSelected) row=\(position.row - 1)")
-                renderGrid()
+                renderGrid(refreshAnchor: false)
             } else {
                 collapseGrid()
             }
@@ -2292,7 +2292,8 @@ final class InputController: IMKInputController {
     private func apply(_ snap: RimeSnapshot, allowFM: Bool = true) {
         guard ownsKeyboardInput else { return }
         guard !nameMode, !namePeekMode else { return }
-        if snap.preedit != lastPreedit {
+        let preeditChanged = snap.preedit != lastPreedit
+        if preeditChanged {
             expanded = false
             gridRaw.removeAll()
             gridFlat.removeAll()
@@ -2354,10 +2355,11 @@ final class InputController: IMKInputController {
         }
 
         showMarkedText(snap)
+        let shouldRefreshAnchor = preeditChanged || !candidateWindow.isVisible
         if expanded {
-            renderGrid()
+            renderGrid(refreshAnchor: shouldRefreshAnchor)
         } else if !displayed.isEmpty || !barCandidates.isEmpty {
-            renderBar()
+            renderBar(refreshAnchor: shouldRefreshAnchor)
             if allowFM {
                 scheduleFMPrediction(snap)
             }
@@ -2457,7 +2459,7 @@ final class InputController: IMKInputController {
 
     // MARK: - 候选窗
 
-    private func renderBar() {
+    private func renderBar(refreshAnchor: Bool = true) {
         guard !nameMode, !namePeekMode else { return }
         guard let snap = snapshot, !displayed.isEmpty else {
             hideCandidates()
@@ -2477,7 +2479,10 @@ final class InputController: IMKInputController {
             barItems = barCandidateItems()
             barSelected = min(selectedBarIndex(), max(0, barItems.count - 1))
         }
-        let caret = Self.caretRect(client)
+        let shouldQueryCaret = refreshAnchor || !candidateWindow.hasValidAnchor
+        let caret = shouldQueryCaret
+            ? Self.caretRect(client, allowFallbacks: !candidateWindow.hasValidAnchor)
+            : .null
         candidateWindow.show(
             barItems: barItems,
             barSelectedIndex: barSelected,
@@ -2486,6 +2491,7 @@ final class InputController: IMKInputController {
             expanded: false,
             droplet: dropletModel,
             caretRect: caret,
+            refreshAnchor: shouldQueryCaret,
             selectedCategory: gridCategory,
             gridGrouped: gridGrouped,
             onSelectCategory: { [weak self] category in
@@ -2503,11 +2509,14 @@ final class InputController: IMKInputController {
         DebugLog.log("候选条 preedit='\(snap.preedit)' \(barItems.map { $0.text }.joined(separator: "|")) sel=\(barSelected)")
     }
 
-    private func renderGrid() {
+    private func renderGrid(refreshAnchor: Bool = true) {
         guard expanded, !nameMode, !namePeekMode else { return }
         let position = gridPosition(of: gridSelected, in: gridRows())
         let items = gridCandidateItems(activeRow: position.row)
-        let caret = Self.caretRect(client)
+        let shouldQueryCaret = refreshAnchor || !candidateWindow.hasValidAnchor
+        let caret = shouldQueryCaret
+            ? Self.caretRect(client, allowFallbacks: !candidateWindow.hasValidAnchor)
+            : .null
         candidateWindow.show(
             barItems: [],
             barSelectedIndex: -1,
@@ -2516,6 +2525,7 @@ final class InputController: IMKInputController {
             expanded: true,
             droplet: dropletModel,
             caretRect: caret,
+            refreshAnchor: shouldQueryCaret,
             selectedCategory: gridCategory,
             gridGrouped: gridGrouped,
             onSelectCategory: { [weak self] category in
@@ -2611,7 +2621,7 @@ final class InputController: IMKInputController {
         gridSelectionTouched = false
         gridSelected = 0
         refreshFromRime()
-        renderBar()
+        renderBar(refreshAnchor: false)
     }
 
     private func selectGrid(_ index: Int, explicit: Bool = true) {
@@ -2768,7 +2778,7 @@ final class InputController: IMKInputController {
         } else {
             gridSelected = min(gridSelected, max(0, entries.count - 1))
         }
-        renderGrid()
+        renderGrid(refreshAnchor: false)
     }
 
     private func selectBar(_ position: Int, explicit: Bool = true) {
@@ -2904,37 +2914,8 @@ final class InputController: IMKInputController {
     }
 
     private func resetComposition() {
-        if namePeekMode { exitNamePeek(restore: false) }
-        nameGridExpanded = false
-        namePeekTimer?.cancel()
-        namePeekTimer = nil
-        namePeekPreedit = ""
-        namePeekMatches = []
-        namePeekSelection = 0
-        preedit = ""
-        lastPreedit = ""
-        composing = false
-        displayed = []
-        snapshot = nil
-        expanded = false
-        gridRaw = []
-        gridFlat = []
-        gridSelected = 0
-        gridSelectionTouched = false
-        gridCategory = .frequency
-        barCandidates = []
-        barSelection = 0
-        barSelectionManual = false
+        resetCompositionStateWithoutHiding()
         preeditAllSelected = false
-        mixedCandidates = []
-        prefixCandidates = []
-        poolPreedit = ""
-        candidatePool = []
-        pageBoosts = []
-        cancelCandidateRequests()
-        fmText = nil
-        learningSegments = []
-        dropletModel.reset()
         hideCandidates()
     }
 
@@ -2986,7 +2967,7 @@ final class InputController: IMKInputController {
                       !self.symbolMode else { return }
                 self.decodedCandidates = results.map { ExtraSuggestion(display: $0, commit: $0, consumeSyllables: 0) }
                 self.rebuildBarCandidates(keepingFocus: false)
-                self.renderBar()
+                self.renderBar(refreshAnchor: false)
             }
         }
     }
@@ -3042,7 +3023,7 @@ final class InputController: IMKInputController {
                 if self.expanded {
                     self.rebuildGrid(selectingID: nil)
                 } else {
-                    self.renderBar()
+                    self.renderBar(refreshAnchor: false)
                 }
             }
         }
@@ -3285,10 +3266,10 @@ final class InputController: IMKInputController {
                     if !self.gridFlat.contains(where: { $0.text == recommended }) {
                         self.rebuildGrid()
                     } else {
-                        self.renderGrid()
+                        self.renderGrid(refreshAnchor: false)
                     }
                 } else {
-                    self.renderBar()
+                    self.renderBar(refreshAnchor: false)
                 }
                 DebugLog.log("AFM \(isLong ? "整句预测" : "短词重排") '\(recommended)' generation=\(generation)")
             }
@@ -3314,11 +3295,66 @@ final class InputController: IMKInputController {
 
     // MARK: - 光标矩形 / 语境
 
-    static func caretRect(_ client: Any?) -> NSRect {
+    static func caretRect(_ client: Any?, allowFallbacks: Bool = false) -> NSRect {
         guard let textInput = client as? IMKTextInput else { return .null }
         var rect = NSRect.null
         _ = textInput.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
+        if CandidateWindowController.isValidCaret(rect) {
+            return rect
+        }
+        guard allowFallbacks else { return rect }
+
+        let marked = textInput.markedRange()
+        let selected = textInput.selectedRange()
+        var candidateLocs: [Int] = []
+        if marked.location != NSNotFound { candidateLocs.append(marked.location) }
+        if selected.location != NSNotFound, !candidateLocs.contains(selected.location) {
+            candidateLocs.append(selected.location)
+        }
+        for loc in candidateLocs {
+            let first = textInput.firstRect(forCharacterRange: NSRange(location: loc, length: 0), actualRange: nil)
+            if CandidateWindowController.isValidCaret(first) {
+                return first
+            }
+        }
+        let axRect = axCaretRect()
+        if CandidateWindowController.isValidCaret(axRect) {
+            return axRect
+        }
         return rect
+    }
+
+    private static func axCaretRect() -> NSRect {
+        guard AXIsProcessTrusted(), !PrivacyGuard.isSecureInputActive() else { return .null }
+        let systemWide = AXUIElementCreateSystemWide()
+        var focused: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
+              let focusedRef = focused,
+              CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else { return .null }
+        let element = unsafeBitCast(focusedRef, to: AXUIElement.self)
+        var rangeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+              let rawRange = rangeRef,
+              CFGetTypeID(rawRange) == AXValueGetTypeID() else { return .null }
+        var boundsRef: CFTypeRef?
+        guard AXUIElementCopyParameterizedAttributeValue(
+            element,
+            kAXBoundsForRangeParameterizedAttribute as CFString,
+            rawRange,
+            &boundsRef
+        ) == .success,
+              let rawBounds = boundsRef,
+              CFGetTypeID(rawBounds) == AXValueGetTypeID(),
+              let rectType = AXValueType(rawValue: kAXValueCGRectType) else { return .null }
+        let boundsValue = unsafeBitCast(rawBounds, to: AXValue.self)
+        var cgRect = CGRect.zero
+        guard AXValueGetType(boundsValue) == rectType,
+              AXValueGetValue(boundsValue, rectType, &cgRect) else { return .null }
+        let primaryHeight = NSScreen.screens.first(where: { $0.frame.origin == .zero })?.frame.height
+            ?? NSScreen.main?.frame.height ?? 0
+        guard primaryHeight > 0 else { return .null }
+        let appKitY = primaryHeight - cgRect.origin.y - cgRect.size.height
+        return NSRect(x: cgRect.origin.x, y: appKitY, width: cgRect.size.width, height: cgRect.size.height)
     }
 
     /// 光标前 ≤60 字:IMK attributedSubstring 为主,拿不到(App 支持残缺/返回空)时

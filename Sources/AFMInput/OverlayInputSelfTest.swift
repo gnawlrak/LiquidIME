@@ -17,6 +17,7 @@ enum OverlayInputSelfTest {
         var caretReads = 0
         var setMarkedCount = 0
         var lastSelectionRange = NSRange(location: 0, length: 0)
+        var simulateBrokenFirstRect = false
 
         init(identifier: String, caret: NSRect) {
             self.identifier = identifier
@@ -52,7 +53,9 @@ enum OverlayInputSelfTest {
         func supportsProperty(_ property: TSMDocumentPropertyTag) -> Bool { false }
         func uniqueClientIdentifierString() -> String? { identifier }
         func string(from range: NSRange, actualRange: NSRangePointer?) -> String? { nil }
-        func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect { caret }
+        func firstRect(forCharacterRange range: NSRange, actualRange: NSRangePointer?) -> NSRect {
+            simulateBrokenFirstRect ? .null : caret
+        }
     }
 
     static func run() throws {
@@ -255,6 +258,42 @@ enum OverlayInputSelfTest {
         guard overlay.marked.isEmpty, !key(overlayController, overlay, "a", 0, flags: .command) else {
             throw Failure(message: "Case G non-composing ⌘A should pass through to host")
         }
+
+        // Case H: 组词中途 180pt 瞬时异常跳变应被拦截
+        overlay.alternateCaret = nil
+        try typeNihao()
+        guard let panelCaseH = NSApp.windows.first(where: { $0 is NSPanel && $0.isVisible && $0.screen == screen }) else {
+            throw Failure(message: "Case H panel missing")
+        }
+        let originXCaseH = panelCaseH.frame.minX
+        overlay.alternateCaret = caret.offsetBy(dx: 180, dy: 0)
+        guard key(overlayController, overlay, "o", 31),
+              panelCaseH.frame.minX == originXCaseH else {
+            throw Failure(message: "Case H 180pt jump was not blocked: got \(panelCaseH.frame.minX), expected \(originXCaseH)")
+        }
+
+        // Case I: 选词导航 → 与展开网格 ↓ 不应重查光标或移动面板
+        overlay.alternateCaret = caret.offsetBy(dx: 80, dy: 0)
+        let readsBeforeNav = overlay.caretReads
+        guard key(overlayController, overlay, "", 124),
+              key(overlayController, overlay, "", 125),
+              overlay.caretReads == readsBeforeNav,
+              panelCaseH.frame.minX == originXCaseH else {
+            throw Failure(message: "Case I navigation queried caret or moved panel: reads \(readsBeforeNav)->\(overlay.caretReads), minX \(originXCaseH)->\(panelCaseH.frame.minX)")
+        }
+        _ = key(overlayController, overlay, "\u{1B}", 53)
+
+        // Case J: 同客户端新组词首键返回 .null 且无 firstRect 时，应沿用同客户端最近锚点而不是掉到屏幕底中
+        overlay.alternateCaret = .null
+        overlay.simulateBrokenFirstRect = true
+        guard key(overlayController, overlay, "n", 45),
+              let panelCaseJ = NSApp.windows.first(where: { $0 is NSPanel && $0.isVisible && $0.screen == screen }),
+              panelCaseJ.frame.minX == originXCaseH else {
+            throw Failure(message: "Case J dropped to screen bottom-center instead of reusing recent client caret")
+        }
+        overlay.simulateBrokenFirstRect = false
+        overlay.alternateCaret = nil
+        _ = key(overlayController, overlay, "\u{1B}", 53)
         overlayController.deactivateServer(overlay)
 
         print("PASS: non-frontmost IMK client: nihao → 你好; Command-Space passed through; delayed suggestions and deactivation did not disturb the next client")

@@ -1059,6 +1059,10 @@ final class CandidateWindowController: NSObject {
     private var lastCaret = NSRect.null
     private var pendingCaret: NSRect?
     private var replacementAnchor = NSRect.null
+    private var recentClientCaret: (clientID: String, rect: NSRect, time: CFTimeInterval)?
+
+    var hasValidAnchor: Bool { Self.screen(for: lastCaret) != nil }
+    static func isValidCaret(_ caret: NSRect) -> Bool { screen(for: caret) != nil }
     private var lastAnchorClientID = ""
     private var placement: Placement?
     private var reveal: CGFloat = 0
@@ -1156,7 +1160,9 @@ final class CandidateWindowController: NSObject {
               gridItems: [CandidateItem], gridSelectedIndex: Int,
               expanded: Bool,
               droplet: CandidateDropletModel,
-              caretRect: NSRect, selectedCategory: GridCategory = .frequency,
+              caretRect: NSRect,
+              refreshAnchor: Bool = true,
+              selectedCategory: GridCategory = .frequency,
               gridGrouped: Bool = false, symbolGrid: Bool = false, nameGrid: Bool = false,
               onSelectCategory: @escaping (GridCategory) -> Void = { _ in },
               onSelectBar: @escaping (Int) -> Void,
@@ -1169,10 +1175,20 @@ final class CandidateWindowController: NSObject {
         self.onSelectGrid = onSelectGrid
         self.onToggleExpand = onToggleExpand
 
-        updateAnchor(caretRect)
+        if refreshAnchor || !hasValidAnchor {
+            updateAnchor(caretRect)
+            if Self.screen(for: lastCaret) == nil,
+               let recent = recentClientCaret,
+               recent.clientID == lastAnchorClientID,
+               CACurrentMediaTime() - recent.time <= 30,
+               Self.screen(for: recent.rect) != nil {
+                lastCaret = recent.rect
+            }
+        }
         let nextPlacement = Self.place(
             at: lastCaret,
-            hasCategoryFooter: !symbolGrid && !nameGrid)
+            hasCategoryFooter: !symbolGrid && !nameGrid,
+            preferredGrowsUp: panel.isVisible ? placement?.growsUp : nil)
         let signature = ContentSignature(
             barItems: barItems, barSelectedIndex: barSelectedIndex,
             barItemLimit: barItemLimit,
@@ -1231,6 +1247,7 @@ final class CandidateWindowController: NSObject {
         lastAnchorClientID = identifier
         pendingCaret = nil
         replacementAnchor = .null
+        recentClientCaret = nil
         lastCaret = .null
     }
 
@@ -1247,12 +1264,18 @@ final class CandidateWindowController: NSObject {
         guard !caret.isNull, caret.origin != .zero,
               caret.origin.x.isFinite, caret.origin.y.isFinite,
               (0..<4000).contains(caret.size.width),
-              caret.size.height > 0, caret.size.height < 200 else { return nil }
+              caret.size.height >= 4, caret.size.height < 200 else { return nil }
         let point = NSPoint(x: caret.minX, y: caret.midY)
-        return NSScreen.screens.first { $0.frame.contains(point) }
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(point) }),
+              caret.origin != screen.frame.origin else { return nil }
+        return screen
     }
 
-    private static func place(at caret: NSRect, hasCategoryFooter: Bool) -> Placement {
+    private static func place(
+        at caret: NSRect,
+        hasCategoryFooter: Bool,
+        preferredGrowsUp: Bool? = nil
+    ) -> Placement {
         let screen = screen(for: caret) ?? NSScreen.main
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
         let scale = screen?.backingScaleFactor ?? 1
@@ -1262,8 +1285,22 @@ final class CandidateWindowController: NSObject {
         let left = caret.isNull ? available.midX - width / 2 : caret.minX
         let below = caret.minY - caretGap
         let above = caret.maxY + caretGap
-        let growsUp = caret.isNull || (below - available.minY < layout.fullHeight
-                                      && available.maxY - above > below - available.minY)
+        let growsUp: Bool
+        if caret.isNull {
+            growsUp = true
+        } else if let preferredGrowsUp {
+            if !preferredGrowsUp && below - available.minY >= layout.compactHeight {
+                growsUp = false
+            } else if preferredGrowsUp && available.maxY - above >= layout.compactHeight {
+                growsUp = true
+            } else {
+                growsUp = below - available.minY < layout.fullHeight
+                    && available.maxY - above > below - available.minY
+            }
+        } else {
+            growsUp = below - available.minY < layout.fullHeight
+                && available.maxY - above > below - available.minY
+        }
         let edge: CGFloat
         if growsUp {
             let preferred = caret.isNull ? visible.minY + 60 : above
@@ -1296,8 +1333,9 @@ final class CandidateWindowController: NSObject {
                 replacementAnchor = .null
             }
         }
-        if currentScreen == previousScreen,
-           max(abs(candidate.minX - lastCaret.minX), abs(candidate.midY - lastCaret.midY)) > 400 {
+        if panel?.isVisible == true,
+           currentScreen == previousScreen,
+           abs(candidate.minX - lastCaret.minX) > 120 || abs(candidate.midY - lastCaret.midY) > 64 {
             guard let pendingCaret, Self.screen(for: pendingCaret) == currentScreen,
                   abs(candidate.minX - pendingCaret.minX) <= 64,
                   abs(candidate.midY - pendingCaret.midY) <= 32 else {
@@ -1307,6 +1345,9 @@ final class CandidateWindowController: NSObject {
         }
         pendingCaret = nil
         lastCaret = candidate
+        if !lastAnchorClientID.isEmpty {
+            recentClientCaret = (clientID: lastAnchorClientID, rect: candidate, time: CACurrentMediaTime())
+        }
     }
 
     private func setExpanded(_ expanded: Bool, in panel: NSPanel) {
@@ -1355,13 +1396,19 @@ final class CandidateWindowController: NSObject {
         guard let panel, let container, let placement else { return }
         let glassFrame = placement.visibleFrame(reveal: reveal)
         let windowFrame = glassFrame.insetBy(dx: -Self.marginH, dy: -Self.marginV)
+        let previousOrigin = panel.frame.origin
         let moved = panel.frame != windowFrame
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if moved { panel.setFrame(windowFrame, display: false) }
         container.applyViewport(size: glassFrame.size, fullHeight: placement.layout.fullHeight)
         CATransaction.commit()
-        if moved && panel.isVisible { onFrameChange?(glassFrame) }
+        if moved && panel.isVisible {
+            if max(abs(windowFrame.origin.x - previousOrigin.x), abs(windowFrame.origin.y - previousOrigin.y)) > 20 {
+                DebugLog.log("候选窗移动 (\(Int(previousOrigin.x)),\(Int(previousOrigin.y)))→(\(Int(windowFrame.origin.x)),\(Int(windowFrame.origin.y)))")
+            }
+            onFrameChange?(glassFrame)
+        }
     }
 
     func shiftPanel(toOriginX originX: CGFloat) {
@@ -1379,7 +1426,6 @@ final class CandidateWindowController: NSObject {
         lastCaret = .null
         pendingCaret = nil
         replacementAnchor = .null
-        lastAnchorClientID = ""
         placement = nil
         stopAnimation()
         reveal = 0

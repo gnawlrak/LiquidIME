@@ -24,6 +24,6 @@ zsh scripts/setup_rime.sh
 ### 方式 C：从源码构建
 ```zsh
 swift build -c release --product afm-input
-zsh scripts/release_export.sh 0.3.1
+zsh scripts/release_export.sh 0.3.2
 ```
 构建产物位于 `build/release/LiquidIME.app`，也可运行 `zsh scripts/make_pkg.sh` / `zsh scripts/make_dmg.sh` 生成安装包。
