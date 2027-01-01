@@ -58,10 +58,14 @@ final class CharMetaStore {
         return map[first]
     }
 
-    func isEmoji(_ text: String) -> Bool {
+    static func isEmoji(_ text: String) -> Bool {
         text.unicodeScalars.contains {
             $0.properties.isEmojiPresentation || $0.properties.isEmoji
         }
+    }
+
+    func isEmoji(_ text: String) -> Bool {
+        Self.isEmoji(text)
     }
 
     /// 拆字/部首码是部件拼音，能映射到常见部首字形就显示字形。

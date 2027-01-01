@@ -1,4 +1,6 @@
 import AppKit
+import ApplicationServices
+import AVFoundation
 import IMECore
 import RimeKit
 import SwiftUI
@@ -8,8 +10,20 @@ final class CloudSettingsWindowController: NSObject, NSWindowDelegate {
     static let shared = CloudSettingsWindowController()
 
     private var window: NSWindow?
+    private let tabRouter = PrefsTabRouter()
 
     func show() {
+        show(tab: nil)
+    }
+
+    func showPersonalization() {
+        show(tab: .personalization)
+    }
+
+    fileprivate func show(tab: PrefsTab?) {
+        if let tab {
+            tabRouter.selectedTab = tab
+        }
         NSApp.setActivationPolicy(.accessory)
         if let window {
             NSApp.activate(ignoringOtherApps: true)
@@ -17,14 +31,14 @@ final class CloudSettingsWindowController: NSObject, NSWindowDelegate {
             return
         }
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 600, height: 560),
+            contentRect: NSRect(x: 0, y: 0, width: 680, height: 640),
             styleMask: [.titled, .closable, .miniaturizable],
             backing: .buffered, defer: false)
         window.title = "Liquid 偏好设置"
         window.isReleasedWhenClosed = false
         window.delegate = self
         window.contentView = NSHostingView(
-            rootView: CloudSettingsView { [weak self] in
+            rootView: CloudSettingsView(router: tabRouter) { [weak self] in
                 self?.window?.orderOut(nil)
             })
         window.center()
@@ -39,8 +53,14 @@ final class CloudSettingsWindowController: NSObject, NSWindowDelegate {
     }
 }
 
+private final class PrefsTabRouter: ObservableObject {
+    @Published var selectedTab: PrefsTab = .general
+}
+
 private enum PrefsTab: String, CaseIterable, Identifiable {
     case general = "常规"
+    case voice = "语音"
+    case personalization = "个性化"
     case privacy = "隐私"
     case cloud = "云端 AI"
     case lexicon = "词库与同步"
@@ -49,9 +69,8 @@ private enum PrefsTab: String, CaseIterable, Identifiable {
 }
 
 private struct CloudSettingsView: View {
+    @ObservedObject var router: PrefsTabRouter
     let onClose: () -> Void
-
-    @State private var selectedTab: PrefsTab = .general
 
     // 常规
     @State private var schemas: [RimeSchemaInfo] = RimeEngine.shared.availableSchemas()
@@ -68,6 +87,7 @@ private struct CloudSettingsView: View {
     // 隐私
     @State private var windowHotwords = UserPrefs.windowHotwordsEnabled
     @State private var clipboardHotwords = UserPrefs.clipboardHotwordsEnabled
+    @State private var trendingHotwords = UserPrefs.trendingHotwordsEnabled
     @State private var customBlacklist = PrivacyGuard.customBlockedBundleIDs
     @State private var newBundleID = ""
     @State private var privacyStatus = ""
@@ -89,9 +109,36 @@ private struct CloudSettingsView: View {
     @State private var nameCount = NameSourceStore.shared.nameCount
     @State private var lexiconStatus = ""
 
+    // 语音
+    @State private var voiceEnabled = UserPrefs.voiceEnabled
+    @State private var voiceTrigger = UserPrefs.voiceTriggerMode
+    @State private var voiceDefaultMode = UserPrefs.voiceDefaultMode
+    @State private var voiceLocale = UserPrefs.voiceLocaleID
+    @State private var voiceInputStyle = UserPrefs.voiceInputStyle
+    @State private var voiceForceLocal = UserPrefs.voiceForceLocal
+    @State private var voiceAdaptiveLearning = UserPrefs.voiceAdaptiveLearning
+    @State private var voiceTimeout = UserPrefs.voicePostProcessTimeout
+    @State private var voiceWrongInput = ""
+    @State private var voiceRightInput = ""
+    @State private var voiceCorrections = VoiceProfileStore.shared.corrections
+    @State private var voiceStyleSummary = VoiceProfileStore.shared.learnedStyleSummary.joined(separator: "\n")
+    @State private var voiceInputMonitoring = VoiceTriggerMonitor.hasInputMonitoringPermission
+    @State private var voiceMicOK = AudioCaptureEngine.hasMicrophonePermission
+    @State private var voiceAccessibilityOK = AXIsProcessTrusted()
+    @State private var voiceLocaleInstalled: Bool? = nil
+    @State private var voiceASREngine = UserPrefs.voiceASREngine
+    @State private var voicePolishEngine = UserPrefs.voicePolishEngine
+    @State private var voiceLocalOpenAIBaseURL = UserPrefs.voiceLocalOpenAIBaseURL
+    @State private var voiceLocalOpenAIModel = UserPrefs.voiceLocalOpenAIModel
+    @State private var voicePreferBuiltInMic = UserPrefs.voicePreferBuiltInMic
+    @State private var qwenHealth: QwenASRLocalClient.HealthStatus = .unreachable
+    @State private var qwenInstalling = false
+    @State private var voiceHistory: [VoiceHistoryEntry] = VoiceHistoryStore.shared.allEntries
+    @State private var voiceStatus = ""
+
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
-            Picker("", selection: $selectedTab) {
+            Picker("", selection: $router.selectedTab) {
                 ForEach(PrefsTab.allCases) { tab in
                     Text(tab.rawValue).tag(tab)
                 }
@@ -99,9 +146,13 @@ private struct CloudSettingsView: View {
             .pickerStyle(.segmented)
 
             Group {
-                switch selectedTab {
+                switch router.selectedTab {
                 case .general:
                     generalTab
+                case .voice:
+                    voiceTab
+                case .personalization:
+                    PersonalizationTabView()
                 case .privacy:
                     privacyTab
                 case .cloud:
@@ -119,7 +170,325 @@ private struct CloudSettingsView: View {
             }
         }
         .padding(20)
-        .frame(minWidth: 560, minHeight: 520)
+        .frame(minWidth: 660, minHeight: 600)
+    }
+
+    private var voiceTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 12) {
+                Form {
+                    Toggle("启用全本地语音输入", isOn: $voiceEnabled)
+                        .onChange(of: voiceEnabled) { _, newValue in
+                            UserPrefs.voiceEnabled = newValue
+                            VoiceTriggerMonitor.shared.refreshConfiguration()
+                        }
+                    Picker("触发方式", selection: $voiceTrigger) {
+                        ForEach(VoiceTriggerMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .onChange(of: voiceTrigger) { _, newValue in
+                        UserPrefs.voiceTriggerMode = newValue
+                        VoiceTriggerMonitor.shared.refreshConfiguration()
+                    }
+                    Picker("识别引擎", selection: $voiceASREngine) {
+                        ForEach(VoiceASREngine.allCases, id: \.self) { engine in
+                            Text(engine.displayName).tag(engine)
+                        }
+                    }
+                    .onChange(of: voiceASREngine) { _, newValue in
+                        UserPrefs.voiceASREngine = newValue
+                        if newValue.isQwen {
+                            QwenASRLocalClient.shared.ensureRunning(modelID: newValue.rawValue)
+                        }
+                        refreshVoicePermissions()
+                    }
+                    Picker("默认处理模式", selection: $voiceDefaultMode) {
+                        ForEach(VoiceMode.allCases, id: \.self) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .onChange(of: voiceDefaultMode) { _, newValue in
+                        UserPrefs.voiceDefaultMode = newValue
+                    }
+                    Picker("上屏方式", selection: $voiceInputStyle) {
+                        ForEach(VoiceInputStyle.allCases, id: \.self) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+                    .onChange(of: voiceInputStyle) { _, newValue in
+                        UserPrefs.voiceInputStyle = newValue
+                    }
+                    Picker("识别语言", selection: $voiceLocale) {
+                        Text("自动（中英混说推荐）").tag("auto")
+                        Text("简体中文 (zh-CN)").tag("zh-CN")
+                        Text("繁體中文 (zh-TW)").tag("zh-TW")
+                        Text("English (en-US)").tag("en-US")
+                    }
+                    .onChange(of: voiceLocale) { _, newValue in
+                        UserPrefs.voiceLocaleID = newValue
+                    }
+                    Picker("润色后端", selection: $voicePolishEngine) {
+                        ForEach(VoicePolishEngine.allCases, id: \.self) { engine in
+                            Text(engine.displayName).tag(engine)
+                        }
+                    }
+                    .onChange(of: voicePolishEngine) { _, newValue in
+                        UserPrefs.voicePolishEngine = newValue
+                        if newValue == .localMLX || newValue == .auto {
+                            QwenASRLocalClient.shared.ensureRunning(modelID: UserPrefs.voiceASREngine.rawValue)
+                        }
+                        refreshVoicePermissions()
+                    }
+                    if voicePolishEngine == .localOpenAI {
+                        TextField("本地端点 URL（如 http://127.0.0.1:11434/v1）", text: $voiceLocalOpenAIBaseURL)
+                            .onChange(of: voiceLocalOpenAIBaseURL) { _, newValue in
+                                UserPrefs.voiceLocalOpenAIBaseURL = newValue
+                            }
+                        TextField("模型名（如 qwen3:4b）", text: $voiceLocalOpenAIModel)
+                            .onChange(of: voiceLocalOpenAIModel) { _, newValue in
+                                UserPrefs.voiceLocalOpenAIModel = newValue
+                            }
+                    }
+                    Toggle("蓝牙耳机连接时优先使用本机麦克风（音质更清、不切通话模式）", isOn: $voicePreferBuiltInMic)
+                        .onChange(of: voicePreferBuiltInMic) { _, newValue in
+                            UserPrefs.voicePreferBuiltInMic = newValue
+                        }
+                    Toggle("强制全本地模式（语音绝不发往云端）", isOn: $voiceForceLocal)
+                        .onChange(of: voiceForceLocal) { _, newValue in
+                            UserPrefs.voiceForceLocal = newValue
+                        }
+                    Toggle("自适应学习特殊词汇与语气风格", isOn: $voiceAdaptiveLearning)
+                        .onChange(of: voiceAdaptiveLearning) { _, newValue in
+                            UserPrefs.voiceAdaptiveLearning = newValue
+                        }
+                    Stepper(
+                        String(format: "润色基础超时：%.1f 秒（长句自动加预算，超时回退原文）", voiceTimeout),
+                        value: $voiceTimeout,
+                        in: 2.0...15.0,
+                        step: 0.5
+                    )
+                    .onChange(of: voiceTimeout) { _, newValue in
+                        UserPrefs.voicePostProcessTimeout = newValue
+                    }
+                }
+                .formStyle(.grouped)
+
+                if voiceTrigger.usesF5 {
+                    HStack(alignment: .top, spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(.orange)
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("提示：F5 自动重映射为独立热键（彻底屏蔽系统听写弹窗），短按切换 Liquid 语音、长按 ≥0.4s 自动唤醒 Siri；关闭或退出 Liquid 时自动恢复原键。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                            Button("打开系统键盘设置") {
+                                if let url = URL(string: "x-apple.systempreferences:com.apple.Keyboard-Settings.extension") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                            .font(.system(size: 11))
+                        }
+                    }
+                    .padding(10)
+                    .background(RoundedRectangle(cornerRadius: 8).fill(Color.orange.opacity(0.1)))
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        Text("AFM3：\(VoicePostProcessor.shared.isOnDeviceAvailable ? "✓ 就绪" : "✗ 不可用")")
+                        Text("麦克风：\(voiceMicOK ? "✓ 已授权" : "○ 未授权")")
+                        Text("语音模型(\(voiceLocale))：\(voiceLocaleInstalled == true ? "✓ 已就绪" : (voiceLocaleInstalled == false ? "○ 待下载" : "检查中…"))")
+                    }
+                    .font(.system(size: 11))
+
+                    HStack(spacing: 12) {
+                        Text("输入监控(F5)：\(voiceInputMonitoring ? "✓ 已授权" : "○ 未授权")")
+                        Text("辅助功能：\(voiceAccessibilityOK ? "✓ 已授权" : "○ 未授权")")
+                        Text("Qwen3-ASR：\(qwenStatusText)")
+                        Text("MLX 润色：\(mlxPolishStatusText)")
+                        Spacer()
+                    }
+                    .font(.system(size: 11))
+
+                    HStack(spacing: 8) {
+                        if voiceASREngine.isQwen && !qwenHealth.ready {
+                            Button(qwenInstalling ? "正在安装…" : (QwenASRLocalClient.shared.isInstalled ? "启动 Qwen3-ASR" : "安装 Qwen3-ASR")) {
+                                if QwenASRLocalClient.shared.isInstalled {
+                                    QwenASRLocalClient.shared.ensureRunning(modelID: voiceASREngine.rawValue)
+                                    voiceStatus = "正在后台启动并加载 \(voiceASREngine.shortName)…"
+                                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) {
+                                        refreshVoicePermissions()
+                                    }
+                                } else {
+                                    qwenInstalling = true
+                                    voiceStatus = "正在安装本地 MLX 环境并下载 \(voiceASREngine.shortName)…"
+                                    QwenASRLocalClient.shared.installInBackground(modelID: voiceASREngine.rawValue) { ok, msg in
+                                        qwenInstalling = false
+                                        voiceStatus = msg
+                                        refreshVoicePermissions()
+                                    }
+                                }
+                            }
+                            .disabled(qwenInstalling)
+                            .font(.system(size: 11))
+                        }
+                        if !voiceMicOK {
+                            Button("授权麦克风") {
+                                if AVCaptureDevice.authorizationStatus(for: .audio) == .notDetermined {
+                                    Task {
+                                        _ = await AudioCaptureEngine.ensureMicrophonePermission()
+                                        refreshVoicePermissions()
+                                    }
+                                } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                                    NSWorkspace.shared.open(url)
+                                }
+                            }
+                            .font(.system(size: 11))
+                        }
+                        if !voiceInputMonitoring {
+                            Button("授权输入监控") {
+                                _ = VoiceTriggerMonitor.requestInputMonitoringPermission()
+                                refreshVoicePermissions()
+                            }
+                            .font(.system(size: 11))
+                        }
+                        Button("打开授权引导向导…") {
+                            PermissionOnboardingWindowController.shared.show()
+                        }
+                        .font(.system(size: 11))
+                        Button("刷新状态") {
+                            refreshVoicePermissions()
+                        }
+                        .font(.system(size: 11))
+                    }
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+
+                Divider()
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("专有词汇、纠错映射、分场景/按应用语气与学习样本")
+                            .font(.system(size: 12, weight: .semibold))
+                        Text("已融合拼音高频词、gbrain/通讯录人名与语音改写样本，可在「个性化」页集中管理。")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("前往「个性化」→") {
+                        router.selectedTab = .personalization
+                    }
+                    .controlSize(.small)
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+
+                Divider()
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("最近语音记录（本地防丢，共 \(voiceHistory.count) 条）")
+                            .font(.system(size: 12, weight: .semibold))
+                        if let latest = voiceHistory.first {
+                            Text(latest.finalText)
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        } else {
+                            Text("暂无语音记录。")
+                                .font(.system(size: 11))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer()
+                    if voiceHistory.first != nil {
+                        Button("重贴上次") {
+                            VoiceSessionController.shared.repasteLastResult()
+                        }
+                        .controlSize(.small)
+                        Button("复制") {
+                            if let latest = voiceHistory.first {
+                                NSPasteboard.general.clearContents()
+                                NSPasteboard.general.setString(latest.finalText, forType: .string)
+                                voiceStatus = "已复制最近语音结果。"
+                            }
+                        }
+                        .controlSize(.small)
+                        Button("清空") {
+                            VoiceHistoryStore.shared.clear()
+                            voiceHistory = []
+                            voiceStatus = "已清空本地语音记录。"
+                        }
+                        .controlSize(.small)
+                    }
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 8).fill(Color(nsColor: .controlBackgroundColor)))
+
+                if !voiceStatus.isEmpty {
+                    Text(voiceStatus)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .onAppear { refreshVoicePermissions() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            refreshVoicePermissions()
+        }
+    }
+
+    private var qwenStatusText: String {
+        if qwenInstalling { return "安装中…" }
+        if !QwenASRLocalClient.shared.isInstalled { return "○ 未安装" }
+        if qwenHealth.ready { return "✓ 就绪" }
+        if qwenHealth.loading { return "加载模型中…" }
+        if qwenHealth.reachable, let err = qwenHealth.error, !err.isEmpty { return "✗ 异常" }
+        return "○ 待启动"
+    }
+
+    private var mlxPolishStatusText: String {
+        if !qwenHealth.reachable { return "○ 待启动" }
+        if !qwenHealth.polishInstalled { return "○ 未装 mlx-lm" }
+        if qwenHealth.polishReady { return "✓ 就绪" }
+        if qwenHealth.polishLoading { return "加载中…" }
+        if let err = qwenHealth.polishError, !err.isEmpty { return "✗ 异常" }
+        return "○ 未加载"
+    }
+
+    private func refreshVoicePermissions() {
+        voiceMicOK = AudioCaptureEngine.hasMicrophonePermission
+        voiceInputMonitoring = VoiceTriggerMonitor.hasInputMonitoringPermission
+        voiceAccessibilityOK = AXIsProcessTrusted()
+        voiceHistory = VoiceHistoryStore.shared.allEntries
+        if voiceInputMonitoring {
+            VoiceTriggerMonitor.shared.refreshConfiguration()
+        }
+        let locale = (voiceLocale == "auto") ? "zh-CN" : voiceLocale
+        Task {
+            let installed = await AppleSpeechAnalyzerBackend.isLocaleInstalled(locale)
+            let health = await QwenASRLocalClient.shared.fetchHealth()
+            await MainActor.run {
+                if voiceLocale == locale {
+                    voiceLocaleInstalled = installed
+                }
+                qwenHealth = health
+            }
+        }
+    }
+
+    private func exportVoiceProfile() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.nameFieldStringValue = "liquid-voice-profile.json"
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do {
+            let data = try VoiceProfileStore.shared.exportJSONData()
+            try data.write(to: url, options: .atomic)
+            voiceStatus = "已导出到 \(url.lastPathComponent)。"
+        } catch {
+            voiceStatus = "导出失败：\(error.localizedDescription)"
+        }
     }
 
     private var generalTab: some View {
@@ -238,9 +607,14 @@ private struct CloudSettingsView: View {
                     .onChange(of: clipboardHotwords) { _, newValue in
                         UserPrefs.clipboardHotwordsEnabled = newValue
                     }
+                Toggle("联网热词（仅单向拉取公开热榜，不上传输入）", isOn: $trendingHotwords)
+                    .onChange(of: trendingHotwords) { _, newValue in
+                        UserPrefs.trendingHotwordsEnabled = newValue
+                        if newValue { TrendingHotwordsStore.shared.refreshIfNeeded() }
+                    }
             }
             .formStyle(.grouped)
-            .frame(maxHeight: 110)
+            .frame(maxHeight: 145)
 
             HStack(spacing: 8) {
                 TextField("添加 Bundle ID（如 com.example.app）", text: $newBundleID)
@@ -299,6 +673,11 @@ private struct CloudSettingsView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
+        }
+        .onAppear {
+            windowHotwords = UserPrefs.windowHotwordsEnabled
+            clipboardHotwords = UserPrefs.clipboardHotwordsEnabled
+            trendingHotwords = UserPrefs.trendingHotwordsEnabled
         }
     }
 
@@ -458,6 +837,13 @@ private struct CloudSettingsView: View {
                 Text(lexiconStatus)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
+            }
+
+            // 兜底闸门拦下的同步只写 error 日志,这里把原因亮出来,避免"怎么没同步"变成哑谜
+            if case .blocked(let reason)? = GbrianSync.shared.lastOutcome, syncBackend == "gbrain" {
+                Label("gbrain 同步已拦截：\(reason)", systemImage: "exclamationmark.triangle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.orange)
             }
         }
     }

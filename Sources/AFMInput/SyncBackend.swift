@@ -183,9 +183,7 @@ final class HabitSyncManager {
     func syncNow(completion: ((String) -> Void)? = nil) {
         switch activeBackendID {
         case "gbrain":
-            GbrianSync.shared.start()
-            GbrianSync.shared.pullHabitsIfNeeded()
-            completion?("已触发 gbrain 同步。")
+            GbrianSync.shared.syncNow(completion: completion)
         case "icloud":
             triggerICloudSync(completion: completion)
         default:

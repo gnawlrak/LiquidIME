@@ -62,6 +62,28 @@ final class ContextHotwordStore {
         lock.unlock()
     }
 
+    func allActiveTerms(for hostBundleID: String?, limit: Int = 20, now: Date = Date()) -> [String] {
+        guard limit > 0, PrivacyGuard.allowsContextAccess(hostBundleID: hostBundleID) else { return [] }
+        let host = Self.normalizeHost(hostBundleID)
+        var terms: [String] = []
+        var seen = Set<String>()
+        lock.lock()
+        if UserPrefs.windowHotwordsEnabled, !host.isEmpty,
+           let bucket = windowBuckets[host], now.timeIntervalSince(bucket.updatedAt) <= windowTTL {
+            for item in bucket.entries where seen.insert(item.display).inserted {
+                terms.append(item.display)
+            }
+        }
+        if UserPrefs.clipboardHotwordsEnabled,
+           let clip = clipboardBucket, now.timeIntervalSince(clip.updatedAt) <= clipboardTTL {
+            for item in clip.entries where seen.insert(item.display).inserted {
+                terms.append(item.display)
+            }
+        }
+        lock.unlock()
+        return Array(terms.prefix(limit))
+    }
+
     /// 在 `activateServer` / 切换宿主时异步刷新窗口与剪贴板热词；绝不阻塞主线程或弹窗索权。
     func refresh(hostBundleID: String?, pid: pid_t?) {
         guard PrivacyGuard.allowsContextAccess(hostBundleID: hostBundleID) else { return }
@@ -80,7 +102,9 @@ final class ContextHotwordStore {
 
         let clipboardCandidate = readClipboardIfChanged()
         if let clipboardCandidate {
-            ingest(text: clipboardCandidate, source: .clipboard, hostBundleID: hostBundleID, now: now)
+            queue.async { [weak self] in
+                self?.ingest(text: clipboardCandidate, source: .clipboard, hostBundleID: hostBundleID, now: now)
+            }
         }
 
         guard shouldReadWindow else { return }
@@ -335,10 +359,12 @@ final class ContextHotwordStore {
         var parts: [String] = []
 
         if let app = targetApp {
+            AXUIElementSetMessagingTimeout(app, 0.20)
             var winRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &winRef) == .success,
                let winRef, CFGetTypeID(winRef) == AXUIElementGetTypeID() {
                 let win = unsafeBitCast(winRef, to: AXUIElement.self)
+                AXUIElementSetMessagingTimeout(win, 0.20)
                 var titleRef: CFTypeRef?
                 if AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleRef) == .success,
                    let title = titleRef as? String, !title.isEmpty {
@@ -348,10 +374,12 @@ final class ContextHotwordStore {
         }
 
         let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.20)
         var focusedRef: CFTypeRef?
         if AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedRef) == .success,
            let focusedRef, CFGetTypeID(focusedRef) == AXUIElementGetTypeID() {
             let element = unsafeBitCast(focusedRef, to: AXUIElement.self)
+            AXUIElementSetMessagingTimeout(element, 0.20)
             var roleRef: CFTypeRef?
             let role = (AXUIElementCopyAttributeValue(element, kAXRoleAttribute as CFString, &roleRef) == .success)
                 ? (roleRef as? String) : nil
@@ -364,7 +392,24 @@ final class ContextHotwordStore {
                 var countRef: CFTypeRef?
                 let charCount = (AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success)
                     ? (countRef as? Int ?? 0) : 0
-                if charCount <= 100_000 {
+                var grabbedPrefix: String?
+                if charCount > 0, let rangeType = AXValueType(rawValue: kAXValueCFRangeType) {
+                    var sliceRange = CFRange(location: 0, length: min(600, charCount))
+                    if let paramRange = AXValueCreate(rangeType, &sliceRange) {
+                        var sliceRef: CFTypeRef?
+                        if AXUIElementCopyParameterizedAttributeValue(
+                            element,
+                            kAXStringForRangeParameterizedAttribute as CFString,
+                            paramRange,
+                            &sliceRef
+                        ) == .success, let slice = sliceRef as? String, !slice.isEmpty {
+                            grabbedPrefix = slice
+                        }
+                    }
+                }
+                if let grabbedPrefix {
+                    parts.append(grabbedPrefix)
+                } else if charCount <= 20_000 {
                     var valueRef: CFTypeRef?
                     if AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef) == .success,
                        let whole = valueRef as? String, !whole.isEmpty {

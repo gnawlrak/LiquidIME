@@ -46,7 +46,8 @@ for p in "${EXCLUDE_FILES[@]}"; do RS+=(--exclude="/$p"); done
 rm -rf "$EXPORT"
 mkdir -p "$EXPORT"
 rsync -a "${RS[@]}" Sources/ "$EXPORT/Sources/"
-rsync -a --exclude=ranker-eval.tsv --exclude=builtin-user-words.json --exclude=dict.bin Data/ "$EXPORT/Data/"
+rsync -a --exclude=ranker-eval.tsv --exclude=builtin-user-words.json --exclude=dict.bin \
+    --exclude='__pycache__' --exclude='*.pyc' Data/ "$EXPORT/Data/"   # voice 服务跑过会留下带绝对路径的 .pyc
 rsync -a Metal "$EXPORT/Metal" 2>/dev/null || true
 rsync -a \
     --exclude=admin_copy_liquid.sh \

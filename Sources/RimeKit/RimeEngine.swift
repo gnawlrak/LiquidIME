@@ -210,7 +210,8 @@ public final class RimeEngine: @unchecked Sendable {
     }
 
     public func createSession(schema: String? = nil) -> UInt {
-        queue.sync {
+        guard isReady else { return 0 }
+        return queue.sync {
             guard isReady else { return 0 }
             let target = schema ?? Self.preferredSchema
             let session = liquid_rime_create_session()
@@ -225,7 +226,7 @@ public final class RimeEngine: @unchecked Sendable {
     }
 
     public func availableSchemas() -> [RimeSchemaInfo] {
-        var result: [RimeSchemaInfo] = queue.sync {
+        var result: [RimeSchemaInfo] = isReady ? queue.sync {
             guard isReady else { return [] }
             var list = LiquidRimeSchemaList()
             guard liquid_rime_get_schema_list(&list) else { return [] }
@@ -239,7 +240,7 @@ public final class RimeEngine: @unchecked Sendable {
                 let name = item.name.map { String(cString: $0) } ?? id
                 return RimeSchemaInfo(id: id, name: name.isEmpty ? id : name)
             }
-        }
+        } : []
         var seen = Set(result.map(\.id))
         for directory in [Self.userDirectory(), Self.sharedDirectory()] {
             guard let files = try? FileManager.default.contentsOfDirectory(
@@ -279,7 +280,8 @@ public final class RimeEngine: @unchecked Sendable {
     }
 
     public func currentSchema(_ session: UInt) -> String? {
-        queue.sync {
+        guard isReady, session != 0 else { return nil }
+        return queue.sync {
             guard session != 0 else { return nil }
             var buffer = [CChar](repeating: 0, count: 128)
             guard liquid_rime_get_current_schema(session, &buffer, buffer.count) else { return nil }
@@ -290,6 +292,7 @@ public final class RimeEngine: @unchecked Sendable {
 
     @discardableResult
     public func selectSchema(_ session: UInt, _ schemaID: String) -> Bool {
+        guard isReady, session != 0 else { return false }
         var ok = queue.sync { () -> Bool in
             guard isReady, session != 0 else { return false }
             return liquid_rime_select_schema(session, schemaID)
@@ -451,7 +454,10 @@ public final class RimeEngine: @unchecked Sendable {
     }
 
     public func step(_ session: UInt, keyCode: Int32, mask: Int32) -> RimeStep {
-        queue.sync {
+        guard isReady, session != 0 else {
+            return RimeStep(commit: nil, snapshot: nil, handled: false)
+        }
+        return queue.sync {
             guard isReady, session != 0 else {
                 LiquidLog.write("step: not ready ready=\(isReady) session=\(session)")
                 return RimeStep(commit: nil, snapshot: nil)
@@ -466,7 +472,10 @@ public final class RimeEngine: @unchecked Sendable {
     }
 
     public func select(_ session: UInt, index: Int) -> RimeStep {
-        queue.sync {
+        guard isReady, session != 0 else {
+            return RimeStep(commit: nil, snapshot: nil)
+        }
+        return queue.sync {
             guard isReady, session != 0 else {
                 return RimeStep(commit: nil, snapshot: nil)
             }
@@ -478,7 +487,10 @@ public final class RimeEngine: @unchecked Sendable {
     }
 
     public func changePage(_ session: UInt, backward: Bool) -> RimeStep {
-        queue.sync {
+        guard isReady, session != 0 else {
+            return RimeStep(commit: nil, snapshot: nil)
+        }
+        return queue.sync {
             guard isReady, session != 0 else {
                 return RimeStep(commit: nil, snapshot: nil)
             }
@@ -490,7 +502,8 @@ public final class RimeEngine: @unchecked Sendable {
     }
 
     public func snapshot(_ session: UInt) -> RimeSnapshot? {
-        queue.sync {
+        guard isReady, session != 0 else { return nil }
+        return queue.sync {
             guard isReady, session != 0 else { return nil }
             return readSnapshot(session)
         }
@@ -510,7 +523,8 @@ public final class RimeEngine: @unchecked Sendable {
 
     /// 收集当前页及后续页的候选,结束后恢复到原页(展开网格用)
     public func collectCandidates(_ session: UInt, maxPages: Int = 4) -> ([FlatCandidate], Int) {
-        queue.sync {
+        guard isReady, session != 0 else { return ([], 0) }
+        return queue.sync {
             guard isReady, session != 0, let current = readSnapshot(session) else { return ([], 0) }
             let currentPage = current.page
             var page = currentPage
@@ -546,7 +560,10 @@ public final class RimeEngine: @unchecked Sendable {
     /// 从当前页导航到目标页并选中页内候选
     public func selectAt(_ session: UInt, page targetPage: Int, indexInPage: Int, currentPage: Int,
                          expectedText: String? = nil) -> RimeStep {
-        queue.sync {
+        guard isReady, session != 0 else {
+            return RimeStep(commit: nil, snapshot: nil, handled: false)
+        }
+        return queue.sync {
             guard isReady, session != 0 else {
                 return RimeStep(commit: nil, snapshot: nil, handled: false)
             }
@@ -573,6 +590,7 @@ public final class RimeEngine: @unchecked Sendable {
     }
 
     public func clear(_ session: UInt) {
+        guard isReady, session != 0 else { return }
         queue.sync {
             guard session != 0 else { return }
             LiquidLog.write("rime clear session=\(session)")
@@ -581,6 +599,7 @@ public final class RimeEngine: @unchecked Sendable {
     }
 
     public func setOption(_ session: UInt, _ name: String, _ value: Bool) {
+        guard isReady, session != 0 else { return }
         queue.sync {
             guard session != 0 else { return }
             _ = liquid_rime_set_option(session, name, value)
@@ -588,27 +607,31 @@ public final class RimeEngine: @unchecked Sendable {
     }
 
     public func getInput(_ session: UInt) -> String? {
-        queue.sync {
+        guard isReady, session != 0 else { return nil }
+        return queue.sync {
             guard session != 0, let pointer = liquid_rime_get_input(session) else { return nil }
             return String(cString: pointer)
         }
     }
 
     public func getOption(_ session: UInt, _ name: String) -> Bool {
-        queue.sync {
+        guard isReady, session != 0 else { return false }
+        return queue.sync {
             guard session != 0 else { return false }
             return liquid_rime_get_option(session, name)
         }
     }
 
     public func getCaretPosition(_ session: UInt) -> Int {
-        queue.sync {
+        guard isReady, session != 0 else { return 0 }
+        return queue.sync {
             guard session != 0 else { return 0 }
             return Int(liquid_rime_get_caret_pos(session))
         }
     }
 
     public func setCaretPosition(_ session: UInt, _ position: Int) {
+        guard isReady, session != 0 else { return }
         queue.sync {
             guard session != 0 else { return }
             liquid_rime_set_caret_pos(session, Int32(position))
@@ -617,8 +640,17 @@ public final class RimeEngine: @unchecked Sendable {
 
     /// 重新部署（设置页「部署」用）。会阻塞到部署完成。
     public func redeploy() -> Bool {
-        queue.sync {
+        guard isReady else { return false }
+        return queue.sync {
             guard isReady else { return false }
+            stateLock.lock()
+            ready = false
+            stateLock.unlock()
+            defer {
+                stateLock.lock()
+                ready = !liquid_rime_is_maintenance()
+                stateLock.unlock()
+            }
             guard liquid_rime_start_maintenance() || liquid_rime_is_maintenance() else { return false }
             liquid_rime_join_maintenance()
             return true

@@ -56,6 +56,26 @@ final class NameSourceStore {
         return count
     }
 
+    func allDisplayNames(limit: Int = 25) -> [String] {
+        guard limit > 0 else { return [] }
+        lock.lock()
+        let peopleSnapshot = localPeople
+        lock.unlock()
+        var seen = Set<String>()
+        var result: [String] = []
+        let gbrainNames = GbrianSync.isEnabled ? GbrianSync.shared.cachedDisplayNames : []
+        for name in (gbrainNames + peopleSnapshot.map(\.display)) {
+            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2 else { continue }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                result.append(trimmed)
+                if result.count >= limit { break }
+            }
+        }
+        return result
+    }
+
     func refreshIfNeeded() {
         if GbrianSync.isEnabled {
             GbrianSync.shared.refreshNamesIfNeeded()

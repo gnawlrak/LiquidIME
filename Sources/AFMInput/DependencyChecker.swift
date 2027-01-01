@@ -1,5 +1,7 @@
 import AppKit
+import ApplicationServices
 import Foundation
+import IMECore
 import RimeKit
 
 enum DependencyChecker {
@@ -8,6 +10,10 @@ enum DependencyChecker {
         let hasCharMeta: Bool
         let hasLexicon: Bool
         let hasCoreMLModel: Bool
+        let afm3Available: Bool
+        let micAuthorized: Bool
+        let inputMonitoringAuthorized: Bool
+        let accessibilityAuthorized: Bool
 
         var allHealthy: Bool {
             rime.isHealthy && hasCharMeta && hasLexicon && hasCoreMLModel
@@ -21,6 +27,10 @@ enum DependencyChecker {
             lines.append("\(hasCharMeta ? "✓" : "✗") 汉字元数据 char-meta.tsv")
             lines.append("\(hasLexicon ? "✓" : "✗") 本地解码词库 lexicon.tsv")
             lines.append("\(hasCoreMLModel ? "✓" : "✗") CoreML 重排模型 LiquidRanker")
+            lines.append("\(afm3Available ? "✓" : "○") AFM3 端侧润色模型")
+            lines.append("\(micAuthorized ? "✓" : "○") 麦克风权限（首次语音时请求）")
+            lines.append("\(inputMonitoringAuthorized ? "✓" : "○") 输入监控权限（F5 短按触发）")
+            lines.append("\(accessibilityAuthorized ? "✓" : "○") 辅助功能权限（窗口热词/光标定位）")
             if !rime.sharedDefaultYamlExists {
                 lines.append("\n提示：请运行 scripts/setup_rime.sh 下载或部署雾凇拼音共享词库。")
             }
@@ -37,7 +47,11 @@ enum DependencyChecker {
             rime: RimeEngine.shared.dependencyReport(),
             hasCharMeta: hasCharMeta,
             hasLexicon: hasLexicon,
-            hasCoreMLModel: hasModel
+            hasCoreMLModel: hasModel,
+            afm3Available: VoicePostProcessor.shared.isOnDeviceAvailable,
+            micAuthorized: AudioCaptureEngine.hasMicrophonePermission,
+            inputMonitoringAuthorized: VoiceTriggerMonitor.hasInputMonitoringPermission,
+            accessibilityAuthorized: AXIsProcessTrusted()
         )
     }
 
@@ -49,7 +63,10 @@ enum DependencyChecker {
         alert.messageText = report.allHealthy ? "Liquid 依赖检查正常" : "检测到部分依赖缺失"
         alert.informativeText = report.summaryText
         alert.addButton(withTitle: "好")
+        alert.addButton(withTitle: "打开授权引导…")
         NSApp.activate(ignoringOtherApps: true)
-        alert.runModal()
+        if alert.runModal() == .alertSecondButtonReturn {
+            PermissionOnboardingWindowController.shared.show()
+        }
     }
 }

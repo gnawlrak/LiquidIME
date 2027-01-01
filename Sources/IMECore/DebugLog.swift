@@ -1,12 +1,24 @@
 import Foundation
+import Darwin
 
 /// 调试日志:debug 开关 = AFM_DEBUG=1 环境变量 或 存在标志文件 /tmp/afm-ime-debug
 /// (launchd 拉起的进程拿不到 shell 环境变量,所以用标志文件)。日志写 /tmp/afm-ime.log(AFAM_LOG 可覆盖)。
 /// error 级别不受开关限制(崩溃排查必需),额外写 NSLog 进统一日志。
 public enum DebugLog {
+    private static let flagLock = NSLock()
+    private static var cachedFlag = false
+    private static var cachedFlagAt: TimeInterval = 0
+
     public static var isDebug: Bool {
-        ProcessInfo.processInfo.environment["AFM_DEBUG"] == "1"
-            || FileManager.default.fileExists(atPath: "/tmp/afm-ime-debug")
+        if ProcessInfo.processInfo.environment["AFM_DEBUG"] == "1" { return true }
+        let now = ProcessInfo.processInfo.systemUptime
+        flagLock.lock()
+        defer { flagLock.unlock() }
+        if now - cachedFlagAt >= 1.0 {
+            cachedFlag = FileManager.default.fileExists(atPath: "/tmp/afm-ime-debug")
+            cachedFlagAt = now
+        }
+        return cachedFlag
     }
     public static var logPath: String {
         ProcessInfo.processInfo.environment["AFM_LOG"] ?? "/tmp/afm-ime.log"
@@ -41,21 +53,23 @@ public enum DebugLog {
     }
 
     private static func write(_ level: String, _ message: String, file: String, line: Int, function: String) {
+        let now = Date()
         let fname = (file as NSString).lastPathComponent
-        let text = "[\(tsFormatter.string(from: Date()))] [\(level)] [\(fname):\(line) \(function)] \(message)\n"
-        queue.sync {
+        let targetPath = logPath
+        let shouldWriteStderr = (level == "DEBUG" && isatty(STDERR_FILENO) != 0)
+        queue.async {
+            let text = "[\(tsFormatter.string(from: now))] [\(level)] [\(fname):\(line) \(function)] \(message)\n"
             if handle == nil {
-                if !FileManager.default.fileExists(atPath: logPath) {
-                    FileManager.default.createFile(atPath: logPath, contents: nil)
+                if !FileManager.default.fileExists(atPath: targetPath) {
+                    FileManager.default.createFile(atPath: targetPath, contents: nil)
                 }
-                handle = FileHandle(forWritingAtPath: logPath)
+                handle = FileHandle(forWritingAtPath: targetPath)
                 handle?.seekToEndOfFile()
             }
-            if let data = text.data(using: .utf8) {
-                handle?.write(data)
-            }
-            if level == "DEBUG" {
-                FileHandle.standardError.write(data(text))
+            let payload = data(text)
+            handle?.write(payload)
+            if shouldWriteStderr {
+                FileHandle.standardError.write(payload)
             }
         }
     }
