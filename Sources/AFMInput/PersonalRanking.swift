@@ -7,6 +7,7 @@ final class PersonalRanking {
         var phrases: [String: String] = [:]
 
         var isEmpty: Bool { counts.isEmpty && lastChoices.isEmpty && phrases.isEmpty }
+        var entryCount: Int { counts.count + lastChoices.count + phrases.count }
     }
 
     private static var appFolderName: String {
@@ -142,6 +143,53 @@ final class PersonalRanking {
     var snapshot: [String: Int] { history.counts }
     var syncState: SyncState {
         SyncState(counts: history.counts, lastChoices: history.lastChoices, phrases: history.phrases)
+    }
+
+    var personalTermCount: Int {
+        topPersonalTerms(limit: 120).count
+    }
+
+    /// 导出给语音热词与同音纠偏的高频个人词/自定义短语/英文术语。
+    func topPersonalTerms(limit: Int = 25) -> [String] {
+        guard limit > 0 else { return [] }
+        var seen = Set<String>()
+        var result: [String] = []
+        func appendUnique(_ raw: String) {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard trimmed.count >= 2, trimmed.count <= 16 else { return }
+            let key = trimmed.lowercased()
+            if seen.insert(key).inserted {
+                result.append(trimmed)
+            }
+        }
+        // 1. 英文术语 & 自定义短语优先
+        for term in englishTerms.values {
+            appendUnique(term)
+            if result.count >= limit { return result }
+        }
+        for phrase in history.phrases.values {
+            appendUnique(phrase)
+            if result.count >= limit { return result }
+        }
+        // 2. 高频选词（count >= 2）
+        let frequent = history.counts
+            .compactMap { entry, count -> (String, Int)? in
+                guard count >= 2 else { return nil }
+                let parts = entry.split(separator: "\u{1F}", maxSplits: 1)
+                let candidate = parts.count == 2 ? String(parts[1]) : entry
+                let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard trimmed.count >= 2, trimmed.count <= 12 else { return nil }
+                return (trimmed, count)
+            }
+            .sorted { lhs, rhs in
+                if lhs.1 != rhs.1 { return lhs.1 > rhs.1 }
+                return lhs.0 < rhs.0
+            }
+        for (term, _) in frequent {
+            appendUnique(term)
+            if result.count >= limit { break }
+        }
+        return result
     }
 
     static func inputKey(_ preedit: String) -> String {
@@ -426,8 +474,12 @@ final class PersonalRanking {
         flush()
     }
 
-    private func key(_ input: String, _ candidate: String) -> String {
+    static func entryKey(_ input: String, _ candidate: String) -> String {
         "\(input)\u{1F}\(candidate)"
+    }
+
+    private func key(_ input: String, _ candidate: String) -> String {
+        Self.entryKey(input, candidate)
     }
 
     private func save(_ rows: [Row]) {

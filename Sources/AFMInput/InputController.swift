@@ -24,13 +24,33 @@ final class InputController: IMKInputController {
     static let dropletModel = CandidateDropletModel.shared
     private static var suffixSession: UInt = 0
     private static let suffixLock = NSLock()
-    private static func ensureSuffixSession() -> UInt {
+    private static let keystrokeEpochLock = NSLock()
+    private static var keystrokeEpoch: UInt64 = 0
+
+    static func bumpKeystrokeEpoch() -> UInt64 {
+        keystrokeEpochLock.lock()
+        defer { keystrokeEpochLock.unlock() }
+        keystrokeEpoch &+= 1
+        return keystrokeEpoch
+    }
+
+    static func currentKeystrokeEpoch() -> UInt64 {
+        keystrokeEpochLock.lock()
+        defer { keystrokeEpochLock.unlock() }
+        return keystrokeEpoch
+    }
+
+    private static func ensureSuffixSessionLocked() -> UInt {
         if suffixSession == 0 {
             suffixSession = RimeEngine.shared.createSession()
         }
         return suffixSession
     }
     static weak var lastActive: InputController?
+    static var lastActiveClient: IMKTextInput? { lastActive?.client }
+    private var rightOptionHoldTimer: DispatchWorkItem?
+    private var rightOptionHoldActive = false
+    private static var voiceMonitorWired = false
     private static weak var activeController: InputController? {
         willSet {
             if let previous = activeController, previous !== newValue {
@@ -105,6 +125,7 @@ final class InputController: IMKInputController {
     private var lastPreedit = ""
     private var lastPage = -1
     private var composing = false
+    private var lastCompositionActive = false
     private var symbolMode = false
     private var symbolExpanded = false
     private var symbolBuffer = ""
@@ -162,6 +183,7 @@ final class InputController: IMKInputController {
         prev: String,
         fmText: String?,
         pageBoosts: [RimeEngine.FlatCandidate],
+        backfill: [RimeEngine.FlatCandidate] = [],
         personalCandidates: [ExtraSuggestion],
         decodedCandidates: [ExtraSuggestion],
         extraCandidates: [ExtraSuggestion],
@@ -176,11 +198,16 @@ final class InputController: IMKInputController {
         let preferred = ranking.lastChoice(for: key)
         let rime = displayed.enumerated().compactMap { index, candidate -> BarCandidate? in
             guard !partialCommits.contains(candidate.text) else { return nil }
-            guard candidate.text == preferred || !(hideEmoji && CharMetaStore.shared.isEmoji(candidate.text)) else { return nil }
+            guard candidate.text == preferred || !(hideEmoji && CharMetaStore.isEmoji(candidate.text)) else { return nil }
             let source = RimeEngine.FlatCandidate(text: candidate.text, page: rimePage, indexInPage: index)
             return BarCandidate(text: candidate.text, rime: source, isAI: false, extra: nil)
         }
         var merged = rime
+        // 条格有空余时按引擎原序补后续页的文字候选(refreshBarBackfill 已滤掉表情)
+        for source in backfill
+        where !partialCommits.contains(source.text) && !merged.contains(where: { $0.text == source.text }) {
+            merged.append(BarCandidate(text: source.text, rime: source, isAI: false, extra: nil))
+        }
         // 个人词组:分段选拼过的短语,同键打全拼时补进候选(score=100 经 arrange 置顶直出)
         if let phrase = ranking.phrase(for: key),
            !phrase.isEmpty, !partialCommits.contains(phrase),
@@ -262,6 +289,8 @@ final class InputController: IMKInputController {
     private var poolPreedit = ""
     private var candidatePool: [RimeEngine.FlatCandidate] = []
     private var pageBoosts: [RimeEngine.FlatCandidate] = []
+    /// 表情被隐藏后条格有空余时,从后续页补上来的文字候选(见 refreshBarBackfill)
+    private var barBackfill: [RimeEngine.FlatCandidate] = []
     private var suffixPreedit = ""
     private var suffixTask: Task<Void, Never>?
     private var extraCandidates: [ExtraSuggestion] {
@@ -338,7 +367,21 @@ final class InputController: IMKInputController {
         RimeEngine.shared.prepare()
         HabitSyncManager.shared.start()
         NameSourceStore.shared.refreshIfNeeded()
+        Self.ensureVoiceMonitorWired()
         DebugLog.log("Liquid 控制器初始化")
+    }
+
+    static func ensureVoiceMonitorWired() {
+        guard !voiceMonitorWired else { return }
+        voiceMonitorWired = true
+        let monitor = VoiceTriggerMonitor.shared
+        monitor.onShortPressF5 = {
+            VoiceSessionController.shared.toggleFromF5(client: Self.lastActiveClient)
+        }
+        monitor.onLongPressSiri = {
+            VoiceSessionController.shared.handleSiriLongPress()
+        }
+        monitor.startIfNeeded()
     }
 
     deinit {
@@ -365,6 +408,7 @@ final class InputController: IMKInputController {
         RimeEngine.shared.prepare()
         NameSourceStore.shared.refreshIfNeeded()
         HabitSyncManager.shared.pullHabitsIfNeeded()
+        TrendingHotwordsStore.shared.refreshIfNeeded()
         ensureSession()
         if session != 0 {
             applyUserOptions()
@@ -400,6 +444,7 @@ final class InputController: IMKInputController {
         if namePeekMode { exitNamePeek(restore: false) }
         if nameMode { endNameMode() }
         if symbolMode { endSymbolMode() }
+        VoiceSessionController.shared.handleHostDeactivated()
         if Self.activeController === self {
             Self.activeController = nil
             candidateWindow.hide()
@@ -422,6 +467,10 @@ final class InputController: IMKInputController {
             client = sender
         }
         DebugLog.log("commitComposition 调入 composing=\(composing) preedit='\(preedit)'")
+        // 不在宿主抖动触发的 commitComposition 中强杀进行中的语音会话
+        if !VoiceSessionController.shared.isActive {
+            VoiceSessionController.shared.commitOnDeactivate()
+        }
         if namePeekMode { exitNamePeek(restore: false) }
         if nameMode {
             endNameMode()
@@ -450,6 +499,14 @@ final class InputController: IMKInputController {
         prefsItem.target = self
         menu.addItem(prefsItem)
 
+        let pendingCount = PermissionOnboardingWindowController.pendingRequiredCount()
+        let onboardingTitle = pendingCount > 0
+            ? "权限与授权引导（\(pendingCount) 项待授权）…"
+            : "权限与授权引导…"
+        let onboardingItem = NSMenuItem(title: onboardingTitle, action: #selector(openPermissionOnboarding(_:)), keyEquivalent: "")
+        onboardingItem.target = self
+        menu.addItem(onboardingItem)
+
         let schemas = RimeEngine.shared.availableSchemas()
         if !schemas.isEmpty {
             let schemaRoot = NSMenuItem(title: "输入方案", action: nil, keyEquivalent: "")
@@ -464,6 +521,41 @@ final class InputController: IMKInputController {
             }
             schemaRoot.submenu = submenu
             menu.addItem(schemaRoot)
+        }
+
+        let voiceItem = NSMenuItem(
+            title: VoiceSessionController.shared.isActive ? "停止语音输入" : "开始语音输入",
+            action: #selector(toggleVoiceInput(_:)),
+            keyEquivalent: ""
+        )
+        voiceItem.target = self
+        menu.addItem(voiceItem)
+
+        let voiceModeRoot = NSMenuItem(title: "语音模式", action: nil, keyEquivalent: "")
+        let voiceSubmenu = NSMenu(title: "语音模式")
+        for mode in VoiceMode.allCases {
+            let item = NSMenuItem(title: mode.displayName, action: #selector(selectVoiceModeItem(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = mode.rawValue
+            item.state = (mode == UserPrefs.voiceDefaultMode) ? .on : .off
+            voiceSubmenu.addItem(item)
+        }
+        voiceModeRoot.submenu = voiceSubmenu
+        menu.addItem(voiceModeRoot)
+
+        let voicePrefsItem = NSMenuItem(title: "语音个性化…", action: #selector(openVoicePersonalization(_:)), keyEquivalent: "")
+        voicePrefsItem.target = self
+        menu.addItem(voicePrefsItem)
+
+        if let lastVoice = VoiceHistoryStore.shared.latest {
+            let preview = lastVoice.finalText.count > 12 ? String(lastVoice.finalText.prefix(12)) + "…" : lastVoice.finalText
+            let repasteItem = NSMenuItem(
+                title: "重新粘贴上次语音：\(preview)",
+                action: #selector(repasteLastVoice(_:)),
+                keyEquivalent: ""
+            )
+            repasteItem.target = self
+            menu.addItem(repasteItem)
         }
 
         let redeployItem = NSMenuItem(title: "重新部署 Rime", action: #selector(redeployRime(_:)), keyEquivalent: "")
@@ -542,6 +634,28 @@ final class InputController: IMKInputController {
 
     @objc private func openCloudSettings(_ sender: Any?) {
         CloudSettingsWindowController.shared.show()
+    }
+
+    @objc private func openPermissionOnboarding(_ sender: Any?) {
+        PermissionOnboardingWindowController.shared.show()
+    }
+
+    @objc private func openVoicePersonalization(_ sender: Any?) {
+        CloudSettingsWindowController.shared.showPersonalization()
+    }
+
+    @objc private func toggleVoiceInput(_ sender: Any?) {
+        VoiceSessionController.shared.toggleFromF5(client: client)
+    }
+
+    @objc private func repasteLastVoice(_ sender: Any?) {
+        VoiceSessionController.shared.repasteLastResult()
+    }
+
+    @objc private func selectVoiceModeItem(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = VoiceMode(rawValue: raw) else { return }
+        VoiceSessionController.shared.setMode(mode)
     }
 
     @objc private func selectSchemaItem(_ sender: NSMenuItem) {
@@ -650,14 +764,17 @@ final class InputController: IMKInputController {
             }
         }
         Self.activeController = self
-        candidateWindow.setAnchorClient(Self.anchorClientID(for: inputClient))
+        candidateWindow.setAnchorClient(Self.anchorClientID(for: inputClient),
+                                        preservePinnedAnchor: composing)
         suffixTask?.cancel()
         // 词组轨迹守卫:组词中退格(BackSpace revert / Ctrl+BackSpace back_syllable)意味着
         // 选择历史被回退,轨迹与屏幕状态不再一致 → 作废,防学到偏差短语
         if event.type == .keyDown, event.keyCode == 51, composing {
             learningSegments = []
+            pendingCrossSegment = nil
         }
         if event.type == .keyDown {
+            _ = Self.bumpKeystrokeEpoch()
             DebugLog.log("rawKey kc=\(event.keyCode) chars='\(event.charactersIgnoringModifiers ?? "")' mods=\(event.modifierFlags.rawValue) preedit='\(preedit)' composing=\(composing) expanded=\(expanded) name=\(nameMode) peek=\(namePeekMode)")
         }
         let modifiers = event.modifierFlags
@@ -705,8 +822,46 @@ final class InputController: IMKInputController {
 
         switch event.type {
         case .flagsChanged:
+            handleRightOptionVoiceTrigger(event, modifiers: modifiers)
             return handleFlagsChanged(event, modifiers: modifiers)
         case .keyDown:
+            cancelRightOptionHoldTimer()
+            if event.keyCode == 105 && VoiceTriggerMonitor.shared.isHidRemapActive {
+                return true
+            }
+            if VoiceSessionController.shared.isActive {
+                switch event.keyCode {
+                case 48: // Tab: 切换语音模式
+                    VoiceSessionController.shared.cycleMode()
+                    return true
+                case 53: // Esc: 取消语音
+                    VoiceSessionController.shared.cancel()
+                    return true
+                case 36, 76, 49: // Enter / Space: 结束聆听或确认预览
+                    if case .preview = VoiceSessionController.shared.state {
+                        return VoiceSessionController.shared.confirmPreviewIfNeeded()
+                    }
+                    if case .listening = VoiceSessionController.shared.state {
+                        VoiceSessionController.shared.endHoldToTalk()
+                        return true
+                    }
+                default:
+                    break
+                }
+            }
+            if UserPrefs.voiceEnabled,
+               modifiers.intersection([.command, .option, .control, .shift]) == .option,
+               event.keyCode == 6, !event.isARepeat,
+               VoiceSessionController.shared.undoLastPolishToRaw(client: client) {
+                return true
+            }
+            if UserPrefs.voiceEnabled,
+               UserPrefs.voiceTriggerMode == .optionSpace,
+               modifiers.intersection([.command, .option, .control, .shift]) == .option,
+               event.keyCode == 49, !event.isARepeat {
+                VoiceSessionController.shared.toggleFromF5(client: client)
+                return true
+            }
             if composing, !preedit.isEmpty, isSelectAllShortcut(event, modifiers: modifiers) {
                 selectAllPreedit()
                 return true
@@ -754,6 +909,48 @@ final class InputController: IMKInputController {
         default:
             return false
         }
+    }
+
+    private func handleRightOptionVoiceTrigger(_ event: NSEvent, modifiers: NSEvent.ModifierFlags) {
+        guard UserPrefs.voiceEnabled, UserPrefs.voiceTriggerMode.usesRightOption else { return }
+        guard event.keyCode == 61 else {
+            if !modifiers.intersection([.command, .control, .shift]).isEmpty {
+                cancelRightOptionHoldTimer()
+            }
+            return
+        }
+        let optionOnly = modifiers.intersection([.option, .command, .control, .shift]) == .option
+        if optionOnly {
+            guard rightOptionHoldTimer == nil, !rightOptionHoldActive else { return }
+            // 在长按判定窗口内即同步开启预录缓冲，彻底避免前 180ms 首字被吞
+            VoiceSessionController.shared.prepareHoldPreCapture()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                self.rightOptionHoldTimer = nil
+                self.rightOptionHoldActive = true
+                if self.composing && !self.preedit.isEmpty {
+                    self.commitComposition(self.client)
+                }
+                VoiceSessionController.shared.beginHoldToTalk(client: self.client)
+            }
+            rightOptionHoldTimer = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.18, execute: work)
+        } else {
+            let wasPending = (rightOptionHoldTimer != nil)
+            cancelRightOptionHoldTimer()
+            if wasPending && !rightOptionHoldActive {
+                VoiceSessionController.shared.cancelHoldPreCapture()
+            }
+            if rightOptionHoldActive {
+                rightOptionHoldActive = false
+                VoiceSessionController.shared.endHoldToTalk()
+            }
+        }
+    }
+
+    private func cancelRightOptionHoldTimer() {
+        rightOptionHoldTimer?.cancel()
+        rightOptionHoldTimer = nil
     }
 
     private func handleFlagsChanged(_ event: NSEvent, modifiers: NSEvent.ModifierFlags) -> Bool {
@@ -902,6 +1099,7 @@ final class InputController: IMKInputController {
         poolPreedit = ""
         candidatePool = []
         pageBoosts = []
+        barBackfill = []
         cancelCandidateRequests()
         fmText = nil
         learningSegments = []
@@ -1981,13 +2179,39 @@ final class InputController: IMKInputController {
         }
     }
 
+    /// 词频网格首行是否按候选条排法。【未接线】2026-12-24 装机后被用户否决——「为了修复问题锁死了
+    /// 同一输入时任何状态下的第一行字的排列紧密度」:展开态各行用自己的等宽排法,不为过渡去锁静止态的排布。
+    /// 排法代码(CandidateFlowLayout.barRowCount / barCellWidth / gridRows(barFirstRowCount:))与断言保留
+    static let gridBarFirstRow = false
+
+    /// 词频网格首行 = 候选条那一行(2026-12-24「词的位置变化会跳」:首行换成网格等宽列后,
+    /// 同一个词在展开的一瞬间横跳几十点)。首行放几个 = 紧凑条当下显示几个,按候选条自己的列表、
+    /// 同一份 fittingCount 算(列表长度影响编号槽宽,不能用网格列表代替);其他分类/分组网格没有这一行。
+    /// gridBarFirstRow 关着时恒为 0 = 不启用
+    private func gridBarRowCount() -> Int {
+        guard Self.gridBarFirstRow, gridCategory == .frequency, !gridGrouped, !gridFlat.isEmpty else { return 0 }
+        let contentWidth = CandidatePanelLayout.preferredWidth - 2 * CandidatePanelLayout.insetH
+        return min(gridFlat.count, CandidateFlowLayout.barRowCount(
+            texts: barCandidateItems().map(\.text), fontSize: UserPrefs.candidateFontSize,
+            contentWidth: contentWidth))
+    }
+
     private func gridRows() -> [[Int]] {
         guard !gridFlat.isEmpty else { return [] }
         let contentWidth = CandidatePanelLayout.preferredWidth - 2 * CandidatePanelLayout.insetH
         let widths = gridFlat.map { gridTextWidth($0.text) }
         guard gridGrouped else {
-            return CandidateFlowLayout.rows(
-                textWidths: widths, contentWidth: contentWidth, maxPerRow: 6)
+            // 词频网格首行 = 候选条那一行(个数见 gridBarRowCount):数字标签、方向键的行表
+            // 与视图(CandidateFlowLayout.gridRows(barFirstRowCount:))按同一份切分
+            let barCount = gridBarRowCount()
+            guard barCount > 0 else {
+                return CandidateFlowLayout.rows(
+                    textWidths: widths, contentWidth: contentWidth, maxPerRow: 6)
+            }
+            let rest = Array(barCount..<gridFlat.count)
+            let tail = CandidateFlowLayout.rows(
+                textWidths: rest.map { widths[$0] }, contentWidth: contentWidth, maxPerRow: 6)
+            return [Array(0..<barCount)] + tail.map { $0.map { rest[$0] } }
         }
         var groups: [[Int]] = []
         var current: [Int] = []
@@ -2042,6 +2266,7 @@ final class InputController: IMKInputController {
             prev: lastCommittedToken,
             fmText: fmText,
             pageBoosts: pageBoosts,
+            backfill: barBackfill,
             personalCandidates: personalCandidates,
             decodedCandidates: decodedCandidates,
             extraCandidates: extraCandidates,
@@ -2052,6 +2277,7 @@ final class InputController: IMKInputController {
         )
         // 上下文热词（窗口标题/可见文本 + 剪贴板）：纯内存、受 PrivacyGuard 保护；
         // 绝不顶掉 Rime/个人学习首选 #1，插在 min(1, merged.count) 位置
+        var insertedContextCount = 0
         if Self.isPurePinyin(preedit), !barSelectionManual, rimePage == 0, !merged.isEmpty {
             let hotwords = ContextHotwordStore.shared.matches(
                 for: preedit,
@@ -2074,8 +2300,57 @@ final class InputController: IMKInputController {
                 if !hotItems.isEmpty {
                     let insertAt = min(1, merged.count)
                     merged.insert(contentsOf: hotItems, at: insertAt)
+                    insertedContextCount = hotItems.count
                     if mergedSelection >= insertAt {
                         mergedSelection += hotItems.count
+                    }
+                }
+            }
+        }
+        // 联网热词：精确全拼命中且 Rime 首选未能覆盖完整音节时直接置顶 #1（一次打出「安东内利」）；
+        // 其余情况排在 Rime/个人首选 #1 与窗口/剪贴板热词之后，不污染 PersonalRanking
+        if Self.isPurePinyin(preedit),
+           !barSelectionManual,
+           rimePage == 0,
+           !merged.isEmpty,
+           UserPrefs.trendingHotwordsEnabled,
+           !PrivacyGuard.isSecureInputActive() {
+            let claimed = Set(merged.map(\.text))
+            let detailed = TrendingHotwordsStore.shared.detailedMatches(for: preedit, limit: 2)
+                .filter { !claimed.contains($0.term) }
+            if !detailed.isEmpty {
+                let syllableCount = preedit.split(separator: " ").count
+                let topCovered = merged.first.map { $0.text.count >= syllableCount } ?? true
+                let topIsPersonal = merged.first.map { top in
+                    personalCandidates.contains(where: { $0.display == top.text })
+                } ?? false
+                let trendingItems = detailed.map { m in
+                    BarCandidate(
+                        text: m.term,
+                        rime: nil,
+                        isAI: false,
+                        extra: ExtraSuggestion(display: m.term, commit: m.term, consumeSyllables: 0)
+                    )
+                }
+                if let first = detailed.first,
+                   syllableCount >= 3,
+                   !topCovered,
+                   !topIsPersonal,
+                   insertedContextCount == 0,
+                   first.exactFullMatch,
+                   first.term.count >= syllableCount,
+                   first.term.contains(where: TrendingHotwordsStore.isCJK) {
+                    merged.insert(trendingItems[0], at: 0)
+                    if trendingItems.count > 1 {
+                        let restAt = min(2, merged.count)
+                        merged.insert(contentsOf: trendingItems.dropFirst(), at: restAt)
+                    }
+                    mergedSelection = 0
+                } else {
+                    let insertAt = min(1 + insertedContextCount, merged.count)
+                    merged.insert(contentsOf: trendingItems, at: insertAt)
+                    if mergedSelection >= insertAt {
+                        mergedSelection += trendingItems.count
                     }
                 }
             }
@@ -2212,13 +2487,36 @@ final class InputController: IMKInputController {
         pageBoosts = Self.boosts(from: candidatePool, outside: pageTexts, for: key, short: short, ranking: .shared)
     }
 
+    /// 表情被隐藏后条格有空余时,从后续页按引擎原序补文字候选上来,条尽量满格
+    /// (2026-12-24 用户:「a」只剩 5 个、留白一半——该页 8 格里 3 格是表情)。跳过表情;
+    /// 后续页的英文词与「o」条里本就会出现的 of/ok/on 同一处理,不另设门槛
+    private func refreshBarBackfill(_ snap: RimeSnapshot) {
+        let key = snap.preedit
+        let pageTexts = Set(snap.candidates.map(\.text))
+        let visible = snap.candidates.filter { !CharMetaStore.isEmoji($0.text) }.count
+        guard snap.page == 0, Self.hidesEmoji(for: key), visible > 0,
+              visible < CandidateBarMetrics.maxItems else {
+            barBackfill = []
+            return
+        }
+        if poolPreedit != key {
+            let (flat, _) = RimeEngine.shared.collectCandidates(session, maxPages: Self.gridMaxPages)
+            var seen = Set<String>()
+            candidatePool = flat.filter { !$0.text.isEmpty && seen.insert($0.text).inserted }
+            poolPreedit = key
+        }
+        barBackfill = Array(candidatePool.filter {
+            !pageTexts.contains($0.text) && !CharMetaStore.isEmoji($0.text)
+        }.prefix(CandidateBarMetrics.maxItems - visible))
+    }
+
     static func boosts(from pool: [RimeEngine.FlatCandidate], outside pageTexts: Set<String>, for key: String,
                        short: Bool, ranking: PersonalRanking) -> [RimeEngine.FlatCandidate] {
         let preferred = ranking.lastChoice(for: key)
         var ranked: [(source: RimeEngine.FlatCandidate, score: Int)] = []
         for source in pool where !pageTexts.contains(source.text) {
             let text = source.text
-            guard text == preferred || (short && !CharMetaStore.shared.isEmoji(text)) else { continue }
+            guard text == preferred || (short && !CharMetaStore.isEmoji(text)) else { continue }
             let learned = ranking.score(input: key, candidate: text)
             let common = short ? CommonPhrases.rank(text) : 0
             guard learned > 0 || common > 0 else { continue }
@@ -2293,6 +2591,8 @@ final class InputController: IMKInputController {
         guard ownsKeyboardInput else { return }
         guard !nameMode, !namePeekMode else { return }
         let preeditChanged = snap.preedit != lastPreedit
+        // 展开态下拼音变了(选字/续打):下面 renderBar 会启动收起
+        let collapseFollows = expanded && preeditChanged
         if preeditChanged {
             expanded = false
             gridRaw.removeAll()
@@ -2307,6 +2607,7 @@ final class InputController: IMKInputController {
             poolPreedit = ""
             candidatePool = []
             pageBoosts = []
+            barBackfill = []
             cancelCandidateRequests()
             fmText = nil
             preeditAllSelected = false
@@ -2322,6 +2623,13 @@ final class InputController: IMKInputController {
         snapshot = snap
         preedit = snap.preedit
         composing = snap.isComposing && !snap.preedit.isEmpty
+        // 组词锚点钉住:组词开始重置锚点(首帧立即落位),组词期间插入点前移/文本框滚动不跟——
+        // 苹果官方候选窗组词期间不跟光标;组词结束解钉
+        if composing != lastCompositionActive {
+            if composing { candidateWindow.resetAnchor() }
+            candidateWindow.anchorPinned = false
+            lastCompositionActive = composing
+        }
         displayed = snap.candidates
         rimeHighlighted = snap.highlighted
         rimeHighlightedText = snap.candidates.indices.contains(snap.highlighted)
@@ -2330,6 +2638,7 @@ final class InputController: IMKInputController {
         rimePage = snap.page
         rimeLastPage = snap.isLastPage
         refreshPageBoosts(snap)
+        refreshBarBackfill(snap)
         if snap.page == 0, Self.isPurePinyin(snap.preedit), caretIsAtEnd {
             let key = PersonalRanking.pendingPinyin(snap.preedit)
             personalCandidates = PersonalRanking.shared.suggestions(for: key, limit: 3).map {
@@ -2343,12 +2652,13 @@ final class InputController: IMKInputController {
             personalCandidates = []
         }
         rebuildBarCandidates()
-        scheduleExtraCandidates(snap)
+        scheduleExtraCandidates(snap, immediate: collapseFollows)
         if pageChanged && expanded {
             rebuildGrid(selectingID: nil)
         }
 
         if snap.isAsciiMode || (!snap.isComposing && snap.preedit.isEmpty) {
+            candidateWindow.anchorPinned = false
             clearMarkedText()
             hideCandidates()
             return
@@ -2358,12 +2668,18 @@ final class InputController: IMKInputController {
         let shouldRefreshAnchor = preeditChanged || !candidateWindow.isVisible
         if expanded {
             renderGrid(refreshAnchor: shouldRefreshAnchor)
+            candidateWindow.anchorPinned = composing
         } else if !displayed.isEmpty || !barCandidates.isEmpty {
             renderBar(refreshAnchor: shouldRefreshAnchor)
+            candidateWindow.anchorPinned = composing
+            // 网格还在收起途中(选字/续打让拼音变了):把正在收缩的网格换成新候选,收起第一帧
+            // 画出的就是新候选——不再先缩旧网格、落位才换行(2026-12-24 用户:新候选慢一步出现)
+            if preeditChanged { refreshCollapsingGrid(collect: true) }
             if allowFM {
                 scheduleFMPrediction(snap)
             }
         } else {
+            candidateWindow.anchorPinned = false
             hideCandidates()
         }
     }
@@ -2479,7 +2795,7 @@ final class InputController: IMKInputController {
             barItems = barCandidateItems()
             barSelected = min(selectedBarIndex(), max(0, barItems.count - 1))
         }
-        let shouldQueryCaret = refreshAnchor || !candidateWindow.hasValidAnchor
+        let shouldQueryCaret = (refreshAnchor && !candidateWindow.anchorPinned) || !candidateWindow.hasValidAnchor
         let caret = shouldQueryCaret
             ? Self.caretRect(client, allowFallbacks: !candidateWindow.hasValidAnchor)
             : .null
@@ -2513,7 +2829,7 @@ final class InputController: IMKInputController {
         guard expanded, !nameMode, !namePeekMode else { return }
         let position = gridPosition(of: gridSelected, in: gridRows())
         let items = gridCandidateItems(activeRow: position.row)
-        let shouldQueryCaret = refreshAnchor || !candidateWindow.hasValidAnchor
+        let shouldQueryCaret = (refreshAnchor && !candidateWindow.anchorPinned) || !candidateWindow.hasValidAnchor
         let caret = shouldQueryCaret
             ? Self.caretRect(client, allowFallbacks: !candidateWindow.hasValidAnchor)
             : .null
@@ -2528,6 +2844,7 @@ final class InputController: IMKInputController {
             refreshAnchor: shouldQueryCaret,
             selectedCategory: gridCategory,
             gridGrouped: gridGrouped,
+            barFirstRowCount: gridBarRowCount(),
             onSelectCategory: { [weak self] category in
                 self?.selectGridCategory(category)
             },
@@ -2593,10 +2910,59 @@ final class InputController: IMKInputController {
 
     private func expandGrid() {
         guard session != 0, !displayed.isEmpty else { return }
-        let (flat, currentPage) = RimeEngine.shared.collectCandidates(session, maxPages: Self.gridMaxPages)
-        guard !flat.isEmpty else { return }
+        var currentPage = rimePage
+        if gridRaw.isEmpty {
+            let flat: [RimeEngine.FlatCandidate]
+            if poolPreedit == preedit && !candidatePool.isEmpty {
+                flat = candidatePool
+            } else {
+                let collected = RimeEngine.shared.collectCandidates(session, maxPages: Self.gridMaxPages)
+                flat = collected.0
+                currentPage = collected.1
+            }
+            guard !flat.isEmpty else { return }
+            gridRaw = makeGridEntries(flat)
+        }
+        let targetID = selectedBarGridID
+        gridSelectionTouched = barSelectionManual
+        gridSelected = 0
+        expanded = true
+        // 新网格从顶部开始,见 CandidateDropletModel.resetGridScroll
+        dropletModel.resetGridScroll()
+        rebuildGrid(selectingID: targetID)
+        DebugLog.log("展开网格 raw=\(gridRaw.count) category=\(gridCategory.rawValue) shown=\(gridFlat.count) selected=\(gridSelected) currentPage=\(currentPage)")
+    }
+
+    /// 条行候选在网格里的 id
+    private func barGridID(_ item: BarCandidate) -> String {
+        item.rime.map { "\($0.page):\($0.indexInPage)" } ?? "suffix:\(item.extra?.commit ?? item.text)"
+    }
+
+    /// 条行当前选中的候选在网格里的 id(展开/收起中换网格时让网格选中同一个候选)
+    private var selectedBarGridID: String? {
+        guard barCandidates.indices.contains(selectedBarIndex()) else { return nil }
+        return barGridID(barCandidates[selectedBarIndex()])
+    }
+
+    /// 收起时把网格当前选中的候选映射回可见条行下标;不可见则返回 nil
+    static func collapsedBarSelectionIndex(
+        selectedGridID: String,
+        selectedGridText: String,
+        barItemIDs: [String],
+        barItemTexts: [String],
+        visibleBarCount: Int
+    ) -> Int? {
+        let limit = min(visibleBarCount, min(barItemIDs.count, barItemTexts.count))
+        guard limit > 0 else { return nil }
+        if let idMatch = barItemIDs.prefix(limit).firstIndex(of: selectedGridID) {
+            return idMatch
+        }
+        return barItemTexts.prefix(limit).firstIndex(of: selectedGridText)
+    }
+
+    private func makeGridEntries(_ flat: [RimeEngine.FlatCandidate]) -> [GridEntry] {
         let store = CharMetaStore.shared
-        gridRaw = flat.map { c in
+        return flat.map { c in
             let meta = store.meta(for: c.text)
             return GridEntry(
                 text: c.text, page: c.page, indexInPage: c.indexInPage,
@@ -2604,24 +2970,57 @@ final class InputController: IMKInputController {
                 decomp: meta?.decomp, radical: meta?.radical,
                 isEmoji: store.isEmoji(c.text), detail: nil)
         }
-        let selected = barCandidates.indices.contains(selectedBarIndex()) ? barCandidates[selectedBarIndex()] : nil
-        let targetID = selected.map { item in
-            item.rime.map { "\($0.page):\($0.indexInPage)" } ?? "suffix:\(item.text)"
+    }
+
+    /// 把仍在屏上的收起中网格换成当前拼音的候选(collect=false 时复用已收集的 gridRaw,
+    /// 供补选到达后同步)。须与启动收起在同一轮运行循环内调用:收起第一帧画出的就是新候选
+    private func refreshCollapsingGrid(collect: Bool) {
+        guard session != 0, candidateWindow.isCollapsing else { return }
+        if collect {
+            guard !displayed.isEmpty else { return }
+            gridRaw = makeGridEntries(RimeEngine.shared.collectCandidates(session, maxPages: Self.gridMaxPages).0)
+            gridSelected = 0
+            gridSelectionTouched = false
+            dropletModel.resetGridScroll()
         }
-        gridSelectionTouched = barSelectionManual
-        gridSelected = 0
-        expanded = true
-        rebuildGrid(selectingID: targetID)
-        DebugLog.log("展开网格 raw=\(gridRaw.count) category=\(gridCategory.rawValue) shown=\(gridFlat.count) selected=\(gridSelected) currentPage=\(currentPage)")
+        guard !gridRaw.isEmpty else { return }
+        rebuildGrid(selectingID: selectedBarGridID)
+        candidateWindow.replaceCollapsingGrid(
+            items: gridCandidateItems(activeRow: 0), selectedIndex: gridSelected,
+            selectedCategory: gridCategory, gridGrouped: gridGrouped)
+        DebugLog.log("收起中换网格 entries=\(gridFlat.count) selected=\(gridSelected)")
     }
 
     private func collapseGrid() {
         guard expanded else { return }
+        let selectedEntry = currentExpandedEntry()
+        let wasTouched = gridSelectionTouched
         expanded = false
         gridSelectionTouched = false
         gridSelected = 0
-        refreshFromRime()
-        renderBar(refreshAnchor: false)
+        if let selectedEntry, !barCandidates.isEmpty {
+            let visibleCount = CandidateBarMetrics.fittingCount(
+                barCandidateItems(), width: CandidatePanelLayout.preferredWidth,
+                fontSize: UserPrefs.candidateFontSize)
+            if let idx = Self.collapsedBarSelectionIndex(
+                selectedGridID: gridID(selectedEntry),
+                selectedGridText: selectedEntry.text,
+                barItemIDs: barCandidates.map(barGridID),
+                barItemTexts: barCandidates.map(\.text),
+                visibleBarCount: visibleCount
+            ) {
+                barSelection = idx
+                barSelectionManual = wasTouched || idx > 0
+            } else if wasTouched || barSelection >= visibleCount {
+                barSelection = 0
+                barSelectionManual = false
+            }
+        }
+        if snapshot != nil && !barCandidates.isEmpty {
+            renderBar(refreshAnchor: false)
+        } else {
+            refreshFromRime()
+        }
     }
 
     private func selectGrid(_ index: Int, explicit: Bool = true) {
@@ -2778,7 +3177,7 @@ final class InputController: IMKInputController {
         } else {
             gridSelected = min(gridSelected, max(0, entries.count - 1))
         }
-        renderGrid(refreshAnchor: false)
+        renderGrid(refreshAnchor: !candidateWindow.hasValidAnchor)
     }
 
     private func selectBar(_ position: Int, explicit: Bool = true) {
@@ -2816,11 +3215,46 @@ final class InputController: IMKInputController {
         DebugLog.log("词组学习 '\(phrase)' ← " + learningSegments.map { "\($0.key)/\($0.word)" }.joined(separator: " + "))
     }
 
+    /// 跨上屏词组学习:上一次上屏的 (段键→词) 在 10 秒内与本次组合成短语,键 = 用户实际打的键
+    /// (shal/shale 都行)。分两次组词上屏的词组(啥→了)此前完全不学——词组学习只在
+    /// 一次组词内连选多段时触发,而搭配记忆只能给已有候选排序、造不出新候选。
+    /// 一次即学(搜狗/Rime encode_commit_history 同款语义):跨上屏配对只会由刻意的
+    /// 两步选字形成,本身就是用户真实文本;防污染靠 ⌃⌫ 忘词 + 只对精确键串生效 + 5000 上限
+    private var pendingCrossSegment: (key: String, word: String)?
+    private var pendingCrossCommitAt: TimeInterval = 0
+
+    /// 纯决策:上一上屏段 + 本次上屏段是否组成可学短语(10 秒窗口/组合键 4-24 字母/短语 2-12 字)
+    static func crossCommitPair(
+        pending: (key: String, word: String)?, elapsed: TimeInterval,
+        key: String, word: String
+    ) -> (key: String, phrase: String)? {
+        guard let previous = pending, elapsed <= 10 else { return nil }
+        let joinedKey = previous.key + key
+        let joinedPhrase = previous.word + word
+        guard (4...24).contains(joinedKey.count), (2...12).contains(joinedPhrase.count) else { return nil }
+        return (joinedKey, joinedPhrase)
+    }
+
+    private func learnCrossCommitPhrase(key: String, word: String) {
+        defer {
+            pendingCrossSegment = (key, word)
+            pendingCrossCommitAt = ProcessInfo.processInfo.systemUptime
+        }
+        let elapsed = ProcessInfo.processInfo.systemUptime - pendingCrossCommitAt
+        guard let pair = Self.crossCommitPair(pending: pendingCrossSegment, elapsed: elapsed,
+                                              key: key, word: word) else { return }
+        PersonalRanking.shared.learnPhrase(key: pair.key, phrase: pair.phrase)
+        DebugLog.log("跨上屏词组学习 '\(pair.phrase)' ← \(pendingCrossSegment!.key)/\(pendingCrossSegment!.word) + \(key)/\(word)")
+    }
+
     private func commitExtraSuggestion(_ suggestion: ExtraSuggestion, explicit: Bool) {
         let syllables = preedit.split(separator: " ").map(String.init).filter { !$0.isEmpty }
         let consume = suggestion.consumeSyllables
         if consume == 0 {
             recordSelection(suggestion.commit, input: PersonalRanking.pendingPinyin(preedit), explicit: explicit)
+            // 前缀/候选补全也接入跨上屏学习链(此前这条路径完全不学:6 选前缀啥 + 1 选了
+            // 打出的 啥了 永远学不成 shale→啥了)
+            learnCrossCommitPhrase(key: PersonalRanking.pendingPinyin(preedit), word: suggestion.commit)
             insertText(suggestion.commit)
             if session != 0 { RimeEngine.shared.clear(session) }
             clearMarkedText()
@@ -2830,7 +3264,10 @@ final class InputController: IMKInputController {
         guard consume > 0, consume < syllables.count, session != 0, caretIsAtEnd else { return }
         learningSegments = []
         let remaining = syllables.dropFirst(consume).joined()
-        recordSelection(suggestion.commit, input: PersonalRanking.consumedInput(before: preedit, remaining: remaining), explicit: explicit)
+        let consumedKey = PersonalRanking.consumedInput(before: preedit, remaining: remaining)
+        recordSelection(suggestion.commit, input: consumedKey, explicit: explicit)
+        // 前缀上屏是跨上屏链条的一环:6 选「啥」(consume=1) 后再选「了」,组合成 shale→啥了
+        learnCrossCommitPhrase(key: consumedKey, word: suggestion.commit)
         RimeEngine.shared.clear(session)
         clearMarkedText()
         insertText(suggestion.commit)
@@ -2867,7 +3304,14 @@ final class InputController: IMKInputController {
         if let commit = step.commit, !commit.isEmpty {
             if remaining.isEmpty {
                 learnPhraseFromSegments()
+                // 跨上屏链条:以整段组词的 (键→词) 与上一次上屏组合学习,并作为下一环的待组合段
+                // (多段组词一次上屏时 input 只是最后一段的键,必须用全段拼接)
+                let wholeKey = learningSegments.map { $0.key }.joined()
+                let wholeWord = learningSegments.map { $0.word }.joined()
                 learningSegments = []
+                if !wholeKey.isEmpty, !wholeWord.isEmpty {
+                    learnCrossCommitPhrase(key: wholeKey, word: wholeWord)
+                }
             }
             insertText(commit)
             clearMarkedText()
@@ -2885,6 +3329,7 @@ final class InputController: IMKInputController {
     private func commitRawInput() {
         guard session != 0 else { return }
         learningSegments = []   // 拼音原文上屏 = 放弃分段流,词组轨迹作废
+        pendingCrossSegment = nil
         let raw = RimeEngine.shared.getInput(session) ?? preedit
         if !raw.isEmpty {
             insertText(raw)
@@ -2908,6 +3353,7 @@ final class InputController: IMKInputController {
     private func cancelCurrentComposition() {
         guard session != 0 else { return }
         learningSegments = []   // Esc 取消,词组轨迹作废
+        pendingCrossSegment = nil
         RimeEngine.shared.clear(session)
         clearMarkedText()
         resetComposition()
@@ -2915,6 +3361,8 @@ final class InputController: IMKInputController {
 
     private func resetComposition() {
         resetCompositionStateWithoutHiding()
+        lastCompositionActive = false
+        candidateWindow.anchorPinned = false
         preeditAllSelected = false
         hideCandidates()
     }
@@ -2972,7 +3420,7 @@ final class InputController: IMKInputController {
         }
     }
 
-    private func scheduleExtraCandidates(_ snap: RimeSnapshot) {
+    private func scheduleExtraCandidates(_ snap: RimeSnapshot, immediate: Bool = false) {
         guard Self.isPurePinyin(snap.preedit) else {
             mixedCandidates = []
             prefixCandidates = []
@@ -2990,22 +3438,32 @@ final class InputController: IMKInputController {
         suffixTask?.cancel()
         let existing = Set(snap.candidates.map(\.text))
         let full = snap.candidates.first?.text ?? ""
-        let auxiliary = Self.ensureSuffixSession()
-        guard auxiliary != 0 else { return }
+        let epoch = Self.currentKeystrokeEpoch()
+        // 收起途中不等防抖:条行马上要露出来,补选晚一步 = 条先出一版、下一帧又跳一次
+        let collapsing = immediate || candidateWindow.isCollapsing
         suffixTask = Task.detached(priority: .utility) { [weak self] in
-            try? await Task.sleep(nanoseconds: learnedPrefixes.isEmpty ? 300_000_000 : 120_000_000)
-            guard !Task.isCancelled else { return }
+            if !collapsing {
+                try? await Task.sleep(nanoseconds: learnedPrefixes.isEmpty ? 300_000_000 : 120_000_000)
+            }
+            guard !Task.isCancelled, Self.currentKeystrokeEpoch() == epoch else { return }
+            Self.suffixLock.lock()
+            let auxiliary = Self.ensureSuffixSessionLocked()
+            Self.suffixLock.unlock()
+            guard auxiliary != 0, !Task.isCancelled, Self.currentKeystrokeEpoch() == epoch else { return }
             DebugLog.log("suffix lookup start")
             let startedAt = Date()
             let mixed = Self.lookupMixedCandidates(
-                session: auxiliary, raw: raw, existing: existing, full: full
+                session: auxiliary, raw: raw, existing: existing, full: full,
+                expectedEpoch: epoch
             ).map {
                 ExtraSuggestion(display: $0, commit: $0, consumeSyllables: 0)
             }
+            guard !Task.isCancelled, Self.currentKeystrokeEpoch() == epoch else { return }
             let prefixes = mixed.isEmpty || !learnedPrefixes.isEmpty
                 ? Self.lookupPrefixCandidates(
                     session: auxiliary, syllables: syllables, existing: existing, full: full,
-                    learned: learnedPrefixes, includeUnlearned: mixed.isEmpty)
+                    learned: learnedPrefixes, includeUnlearned: mixed.isEmpty,
+                    expectedEpoch: epoch)
                 : []
             let elapsed = String(format: "%.0f", -startedAt.timeIntervalSinceNow * 1000)
             DebugLog.log("extra lookup done \(elapsed)ms mixed=\(mixed.count) prefixes=\(prefixes.count) canceled=\(Task.isCancelled)")
@@ -3022,6 +3480,10 @@ final class InputController: IMKInputController {
                 self.rebuildBarCandidates(keepingFocus: true)
                 if self.expanded {
                     self.rebuildGrid(selectingID: nil)
+                } else if self.candidateWindow.isCollapsing && !self.gridFlat.isEmpty {
+                    // 收起中的网格与落位后的条行一起同步,免得落到条行时候选再跳一次
+                    self.renderBar(refreshAnchor: false)
+                    self.refreshCollapsingGrid(collect: false)
                 } else {
                     self.renderBar(refreshAnchor: false)
                 }
@@ -3033,11 +3495,14 @@ final class InputController: IMKInputController {
     /// 选中前缀短语时只提交这段，剩余拼音继续留在组合里。
     static func lookupPrefixCandidates(
         session: UInt, syllables: [String], existing: Set<String>, full: String,
-        learned: [Int: String] = [:], includeUnlearned: Bool = true
+        learned: [Int: String] = [:], includeUnlearned: Bool = true,
+        expectedEpoch: UInt64? = nil
     ) -> [ExtraSuggestion] {
         guard session != 0, !Task.isCancelled else { return [] }
+        if let expectedEpoch, currentKeystrokeEpoch() != expectedEpoch { return [] }
         suffixLock.lock()
         defer { suffixLock.unlock() }
+        if let expectedEpoch, currentKeystrokeEpoch() != expectedEpoch { return [] }
         guard syllables.count >= 3 || !learned.isEmpty else { return [] }
         let longest = min(5, syllables.count - 1)
         guard longest >= 1 else { return [] }
@@ -3045,17 +3510,21 @@ final class InputController: IMKInputController {
 
         func query(_ length: Int) -> [String] {
             guard !Task.isCancelled, queryBudget > 0 else { return [] }
+            if let expectedEpoch, currentKeystrokeEpoch() != expectedEpoch { return [] }
             queryBudget -= 1
             let prefix = syllables.prefix(length).joined()
             RimeEngine.shared.clear(session)
             for scalar in prefix.unicodeScalars {
                 guard !Task.isCancelled else { return [] }
+                if let expectedEpoch, currentKeystrokeEpoch() != expectedEpoch { return [] }
                 _ = RimeEngine.shared.step(
                     session, keyCode: Int32(scalar.value), mask: 0)
             }
+            if let expectedEpoch, currentKeystrokeEpoch() != expectedEpoch { return [] }
             var list = RimeEngine.shared.snapshot(session)?.candidates.map(\.text) ?? []
             if let choice = learned[length], !list.contains(choice) {
-                list = RimeEngine.shared.collectCandidates(session, maxPages: gridMaxPages).0.map(\.text)
+                if let expectedEpoch, currentKeystrokeEpoch() != expectedEpoch { return [] }
+                list = RimeEngine.shared.collectCandidates(session, maxPages: 2).0.map(\.text)
             }
             DebugLog.log("prefix lookup len=\(length) pinyin='\(prefix)' list=\(list.prefix(5).joined(separator: "|"))")
             return list
@@ -3065,11 +3534,12 @@ final class InputController: IMKInputController {
         let ordinaryLengths = includeUnlearned ? (1...longest).reversed().filter { learned[$0] == nil } : []
         for length in learned.keys.sorted(by: >) + ordinaryLengths {
             guard !Task.isCancelled, queryBudget > 0 else { break }
+            if let expectedEpoch, currentKeystrokeEpoch() != expectedEpoch { return [] }
             guard length > 0, length < syllables.count else { continue }
             let candidates = query(length)
             let choice = learned[length].flatMap { candidates.contains($0) ? $0 : nil }
             guard let text = choice ?? candidates.first, !text.isEmpty, text != full,
-                  !CharMetaStore.shared.isEmoji(text) else { continue }
+                  !CharMetaStore.isEmoji(text) else { continue }
             let standalonePhrase = length >= 2 && text.count == length && text.unicodeScalars.allSatisfy(\.properties.isIdeographic)
             let leadingCharacter = length == 1 && text.count == 1 && full.hasPrefix(text)
             guard choice != nil || (includeUnlearned && (standalonePhrase || leadingCharacter)) else { continue }
@@ -3089,23 +3559,28 @@ final class InputController: IMKInputController {
 
     /// 中英混打：在原始按键串里找英文后缀或英文前缀，与另一侧的中文候选合成。
     static func lookupMixedCandidates(
-        session: UInt, raw: String, existing: Set<String>, full: String
+        session: UInt, raw: String, existing: Set<String>, full: String,
+        expectedEpoch: UInt64? = nil
     ) -> [String] {
         guard session != 0, !Task.isCancelled else { return [] }
+        if let expectedEpoch, currentKeystrokeEpoch() != expectedEpoch { return [] }
         let letters = String(raw.lowercased().filter { $0.isASCII && $0.isLetter })
         guard letters.count >= 4, letters.count <= 28 else { return [] }
         suffixLock.lock()
         defer { suffixLock.unlock() }
+        if let expectedEpoch, currentKeystrokeEpoch() != expectedEpoch { return [] }
 
         var cache: [String: [String]] = [:]
         var queryBudget = 10
         func query(_ fragment: String) -> [String] {
             if let hit = cache[fragment] { return hit }
             guard !Task.isCancelled, queryBudget > 0 else { return [] }
+            if let expectedEpoch, currentKeystrokeEpoch() != expectedEpoch { return [] }
             queryBudget -= 1
             RimeEngine.shared.clear(session)
             for scalar in fragment.unicodeScalars {
                 guard !Task.isCancelled else { return [] }
+                if let expectedEpoch, currentKeystrokeEpoch() != expectedEpoch { return [] }
                 _ = RimeEngine.shared.step(
                     session, keyCode: Int32(scalar.value), mask: 0)
             }
@@ -3228,8 +3703,8 @@ final class InputController: IMKInputController {
                     && PrivacyGuard.allowsCloudOrLLM(hostBundleID: self.client?.bundleIdentifier())
             }
             guard stillCurrent else { return }
-            // 上文在真正出手时才抓(IMK 优先,AX 兜底):避免每次按键都走 IMK/AX 读文本
-            let context = await MainActor.run { Self.contextBeforeCaret(self.client) }
+            // 上文在真正出手时才抓(IMK 优先,AX 后台异步兜底):避免每次按键或主线程被 AX IPC 阻塞
+            let context = await Self.contextBeforeCaretAsync(self.client)
             // 短词重排必须有上文:句首无语境时 LLM 纯靠语感瞎猜(实测准确率极差),不预测
             guard isLong || !context.isEmpty else { return }
             let sceneHint = SceneRouter.effectiveScene(for: hostID).fmHint
@@ -3295,8 +3770,79 @@ final class InputController: IMKInputController {
 
     // MARK: - 光标矩形 / 语境
 
+    private static var firstRectBiasByClient: [String: CGFloat] = [:]
+
+    private static func recordFirstRectBias(_ ratio: CGFloat, for clientKey: String) {
+        guard !clientKey.isEmpty else { return }
+        if firstRectBiasByClient.count >= 64, firstRectBiasByClient[clientKey] == nil {
+            firstRectBiasByClient.removeAll()
+        }
+        firstRectBiasByClient[clientKey] = ratio
+    }
+
     static func caretRect(_ client: Any?, allowFallbacks: Bool = false) -> NSRect {
         guard let textInput = client as? IMKTextInput else { return .null }
+        // 组词串的真实位置优先:marked range 的起点才是光标所在——字符 0 是文本开头,
+        // 在光标不在文首的宿主(ZCode 编曲器等)会拿到十万八千里外的矩形(候选条飞到右边即此)。
+        // 两者同在一行时取 firstRect(字形紧贴;attributes 的 line box 行高含留白,条会浮高一截);
+        // 两者不在同一行 = 宿主把 firstRect 报偏了一整行(ZCode 编曲器始终高一行:firstRect y=160
+        // 而 line box y=142 / 86 对 65,按 firstRect 放置条顶就压住真实文字行——「挡输入框」皆此),
+        // 且 marked > 0 时该宿主对 lineBox 返回零矩形:按 clientID 校准 index 0 的偏差并纠偏。
+        let clientKey = anchorClientID(for: textInput)
+        let marked = textInput.markedRange()
+        if marked.location != NSNotFound {
+            var markedRect = NSRect.null
+            _ = textInput.attributes(forCharacterIndex: marked.location, lineHeightRectangle: &markedRect)
+            if !CandidateWindowController.isValidCaret(markedRect), marked.location > 0 {
+                // 行尾(index == 文本长度)有的宿主不给行框,退一格取同一行的
+                var previous = NSRect.null
+                _ = textInput.attributes(forCharacterIndex: marked.location - 1, lineHeightRectangle: &previous)
+                if CandidateWindowController.isValidCaret(previous) { markedRect = previous }
+            }
+            let markedFirst = textInput.firstRect(
+                forCharacterRange: NSRange(location: marked.location, length: 0), actualRange: nil)
+            DebugLog.log("caret marked=\(marked.location) firstRect=\(markedFirst) lineBox=\(markedRect)")
+            if CandidateWindowController.isValidCaret(markedFirst) {
+                if CandidateWindowController.isValidCaret(markedRect) {
+                    if let ratio = CandidateWindowController.firstRectVerticalBiasRatio(
+                        firstRect: markedFirst, lineBox: markedRect) {
+                        recordFirstRectBias(ratio, for: clientKey)
+                    }
+                    if !CandidateWindowController.onSameLine(markedFirst, markedRect) {
+                        return NSRect(x: markedFirst.minX, y: markedRect.minY,
+                                      width: markedRect.width, height: markedRect.height)
+                    }
+                    return markedFirst
+                }
+                var line0 = NSRect.null
+                _ = textInput.attributes(forCharacterIndex: 0, lineHeightRectangle: &line0)
+                if let resolved = CandidateWindowController.resolveBiasedMarkedFirst(
+                    markedFirst: markedFirst, line0: line0) {
+                    recordFirstRectBias(resolved.ratio, for: clientKey)
+                    DebugLog.log("caret markedFirst 按 line0 纠偏 ratio=\(String(format: "%.2f", resolved.ratio)) y=\(String(format: "%.1f", markedFirst.minY))→\(String(format: "%.1f", resolved.corrected.minY))")
+                    return resolved.corrected
+                }
+                if firstRectBiasByClient[clientKey] == nil {
+                    let first0 = textInput.firstRect(
+                        forCharacterRange: NSRange(location: 0, length: 0), actualRange: nil)
+                    if let ratio = CandidateWindowController.firstRectVerticalBiasRatio(
+                        firstRect: first0, lineBox: line0) {
+                        recordFirstRectBias(ratio, for: clientKey)
+                    }
+                }
+                if let ratio = firstRectBiasByClient[clientKey], ratio != 0 {
+                    let corrected = CandidateWindowController.applyingVerticalBias(markedFirst, ratio: ratio)
+                    if CandidateWindowController.isValidCaret(corrected) {
+                        DebugLog.log("caret firstRect 纠偏 ratio=\(String(format: "%.2f", ratio)) y=\(String(format: "%.1f", markedFirst.minY))→\(String(format: "%.1f", corrected.minY))")
+                        return corrected
+                    }
+                }
+                return markedFirst
+            }
+            if CandidateWindowController.isValidCaret(markedRect) {
+                return markedRect
+            }
+        }
         var rect = NSRect.null
         _ = textInput.attributes(forCharacterIndex: 0, lineHeightRectangle: &rect)
         if CandidateWindowController.isValidCaret(rect) {
@@ -3304,7 +3850,6 @@ final class InputController: IMKInputController {
         }
         guard allowFallbacks else { return rect }
 
-        let marked = textInput.markedRange()
         let selected = textInput.selectedRange()
         var candidateLocs: [Int] = []
         if marked.location != NSNotFound { candidateLocs.append(marked.location) }
@@ -3327,11 +3872,13 @@ final class InputController: IMKInputController {
     private static func axCaretRect() -> NSRect {
         guard AXIsProcessTrusted(), !PrivacyGuard.isSecureInputActive() else { return .null }
         let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.08)
         var focused: CFTypeRef?
         guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
               let focusedRef = focused,
               CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else { return .null }
         let element = unsafeBitCast(focusedRef, to: AXUIElement.self)
+        AXUIElementSetMessagingTimeout(element, 0.08)
         var rangeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
               let rawRange = rangeRef,
@@ -3357,6 +3904,46 @@ final class InputController: IMKInputController {
         return NSRect(x: cgRect.origin.x, y: appKitY, width: cgRect.size.width, height: cgRect.size.height)
     }
 
+    static func imkContextBeforeCaret(_ client: Any?) -> String? {
+        let hostBundleID = (client as? IMKTextInput)?.bundleIdentifier()
+        guard PrivacyGuard.allowsContextAccess(hostBundleID: hostBundleID) else {
+            DebugLog.log("上文跳过: 安全输入态或黑名单(\(hostBundleID ?? "-"))")
+            return nil
+        }
+        guard let textInput = client as? IMKTextInput else { return nil }
+        let selection = textInput.selectedRange()
+        if selection.location != NSNotFound, selection.location > 0 {
+            let start = max(0, selection.location - 60)
+            if let sub = textInput.attributedSubstring(
+                from: NSRange(location: start, length: selection.location - start)),
+               !sub.string.isEmpty {
+                DebugLog.log("上文[IMK] \(sub.string.suffix(60).count)字")
+                return String(sub.string.suffix(60))
+            }
+        }
+        return nil
+    }
+
+    static func contextBeforeCaretAsync(_ client: Any?) async -> String {
+        let (allowed, imkText): (Bool, String?) = await MainActor.run {
+            let hostBundleID = (client as? IMKTextInput)?.bundleIdentifier()
+            guard PrivacyGuard.allowsContextAccess(hostBundleID: hostBundleID) else {
+                DebugLog.log("上文跳过: 安全输入态或黑名单(\(hostBundleID ?? "-"))")
+                return (false, nil)
+            }
+            return (true, imkContextBeforeCaret(client))
+        }
+        guard allowed else { return "" }
+        if let imkText, !imkText.isEmpty { return imkText }
+        if let ax = await Task.detached(priority: .utility, operation: { Self.axContextBeforeCaret() }).value,
+           !ax.isEmpty {
+            DebugLog.log("上文[AX] \(ax.count)字")
+            return ax
+        }
+        DebugLog.log("上文[无]")
+        return ""
+    }
+
     /// 光标前 ≤60 字:IMK attributedSubstring 为主,拿不到(App 支持残缺/返回空)时
     /// 走辅助功能 AX 读焦点元素兜底;两条路都没有 → 空串(短词门控按句首处理,不猜)
     static func contextBeforeCaret(_ client: Any?) -> String {
@@ -3365,17 +3952,8 @@ final class InputController: IMKInputController {
             DebugLog.log("上文跳过: 安全输入态或黑名单(\(hostBundleID ?? "-"))")
             return ""
         }
-        if let textInput = client as? IMKTextInput {
-            let selection = textInput.selectedRange()
-            if selection.location != NSNotFound, selection.location > 0 {
-                let start = max(0, selection.location - 60)
-                if let sub = textInput.attributedSubstring(
-                    from: NSRange(location: start, length: selection.location - start)),
-                   !sub.string.isEmpty {
-                    DebugLog.log("上文[IMK] \(sub.string.suffix(60).count)字")
-                    return String(sub.string.suffix(60))
-                }
-            }
+        if let imk = imkContextBeforeCaret(client), !imk.isEmpty {
+            return imk
         }
         if let ax = axContextBeforeCaret(), !ax.isEmpty {
             DebugLog.log("上文[AX] \(ax.count)字")
@@ -3385,7 +3963,7 @@ final class InputController: IMKInputController {
         return ""
     }
 
-    /// AX 兜底:系统级焦点元素 → 选中区(组词时=预编辑区,起点即组词前文末尾) + 全文 → 截光标前 60 字
+    /// AX 兜底:系统级焦点元素 → 选中区(组词时=预编辑区,起点即组词前文末尾) + 仅取光标前 60 字
     /// 需在 系统设置 → 隐私与安全性 → 辅助功能 给 Liquid 授权;未授权静默返回 nil
     private static func axContextBeforeCaret() -> String? {
         guard AXIsProcessTrusted() else {
@@ -3396,17 +3974,13 @@ final class InputController: IMKInputController {
             return nil
         }
         let systemWide = AXUIElementCreateSystemWide()
+        AXUIElementSetMessagingTimeout(systemWide, 0.15)
         var focused: CFTypeRef?
         guard AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focused) == .success,
               let focusedRef = focused,
               CFGetTypeID(focusedRef) == AXUIElementGetTypeID() else { return nil }
         let element = unsafeBitCast(focusedRef, to: AXUIElement.self)
-        // 巨型文本(Chromium 网页全文)先探长度,超过 50 万字不拖全文 IPC
-        var countRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success,
-           let n = countRef as? Int, n > 500_000 {
-            return nil
-        }
+        AXUIElementSetMessagingTimeout(element, 0.15)
         var rangeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
               let rawRange = rangeRef,
@@ -3416,12 +3990,30 @@ final class InputController: IMKInputController {
         var range = CFRange(location: 0, length: 0)
         guard AXValueGetType(rangeValue) == rangeType,
               AXValueGetValue(rangeValue, rangeType, &range), range.location > 0 else { return nil }
+        let start = max(0, range.location - 60)
+        var sliceRange = CFRange(location: start, length: range.location - start)
+        if let paramRange = AXValueCreate(rangeType, &sliceRange) {
+            var sliceRef: CFTypeRef?
+            if AXUIElementCopyParameterizedAttributeValue(
+                element,
+                kAXStringForRangeParameterizedAttribute as CFString,
+                paramRange,
+                &sliceRef
+            ) == .success, let slice = sliceRef as? String, !slice.isEmpty {
+                return slice
+            }
+        }
+        // 参数化截取不支持时才回退全文,且严格限制 2 万字以内防止大文档 IPC 卡顿
+        var countRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXNumberOfCharactersAttribute as CFString, &countRef) == .success,
+              let n = countRef as? Int, n <= 20_000 else {
+            return nil
+        }
         var valueRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, kAXValueAttribute as CFString, &valueRef) == .success,
               let whole = valueRef as? String else { return nil }
         let ns = whole as NSString
         guard range.location <= ns.length else { return nil }
-        let start = max(0, range.location - 60)
         return ns.substring(with: NSRange(location: start, length: range.location - start))
     }
     private static var axPermissionHinted = false

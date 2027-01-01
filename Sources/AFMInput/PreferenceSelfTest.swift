@@ -70,6 +70,66 @@ enum PreferenceSelfTest {
         _ = reloaded.merge(state)
         try check(reloaded.lastChoice(for: "nh") == "你好", "remote personal phrase not imported")
         try check(reloaded.suggestions(for: "nh", limit: 3).contains("你好"), "remote alias not rebuilt")
-        print("PASS preference migration, host affinity, aliases, decay, correction, gbrain compatibility")
+
+        // gbrain 镜像:只带 top N、确定性;闸门:硬上限与增量上限拦截,缩小/首次播种放行
+        var big = PersonalRanking.SyncState()
+        for index in 0..<3_000 {
+            big.counts["k\(index)\u{1F}词\(index)"] = index % 7 + 1
+            big.lastChoices["k\(index)"] = "词\(index)"
+        }
+        for index in 0..<2_000 {
+            big.phrases["p\(index)"] = "短语\(index)"
+        }
+        let mirror = GbrianSync.mirror(of: big)
+        try check(mirror.counts.count == GbrianSync.Mirror.maxCounts, "counts not capped")
+        try check(mirror.lastChoices.count == GbrianSync.Mirror.maxLastChoices, "lastChoices not capped")
+        try check(mirror.phrases.count == GbrianSync.Mirror.maxPhrases, "phrases not capped")
+        try check(mirror.counts.values.allSatisfy { $0 >= 5 }, "low-count entries kept over frequent ones")
+        try check(mirror.lastChoices.allSatisfy {
+            (big.counts[PersonalRanking.entryKey($0.key, $0.value)] ?? 0) >= 5
+        }, "rare lastChoices kept over frequent ones")
+        try check(GbrianSync.mirror(of: big) == mirror, "mirror is not deterministic")
+
+        func bytes(_ state: PersonalRanking.SyncState) -> Int {
+            GbrianSync.pageContent(for: state, updatedAt: Date(timeIntervalSince1970: 0))?.utf8.count ?? 0
+        }
+        let empty = PersonalRanking.SyncState()
+        let tiny = PersonalRanking.SyncState(counts: ["a\u{1F}啊": 1])
+        try check(GbrianSync.gate(outgoing: mirror, outgoingBytes: bytes(mirror), remote: empty, remoteBytes: 0) == nil,
+                  "first seed blocked")
+        try check(GbrianSync.gate(outgoing: mirror, outgoingBytes: bytes(mirror), remote: big, remoteBytes: bytes(big)) == nil,
+                  "shrinking the page blocked")
+        try check(GbrianSync.gate(outgoing: mirror, outgoingBytes: bytes(mirror), remote: mirror, remoteBytes: bytes(mirror)) == nil,
+                  "unchanged page blocked")
+        let oversized = PersonalRanking.SyncState(counts: Dictionary(
+            uniqueKeysWithValues: (0...GbrianSync.Gate.maxEntries).map { ("k\($0)\u{1F}词", 1) }))
+        try check(GbrianSync.gate(outgoing: oversized, outgoingBytes: bytes(oversized), remote: empty, remoteBytes: 0) != nil,
+                  "hard entry cap not enforced")
+        try check(GbrianSync.gate(outgoing: tiny, outgoingBytes: GbrianSync.Gate.maxBytes + 1, remote: empty, remoteBytes: 0) != nil,
+                  "hard byte cap not enforced")
+        let remote = PersonalRanking.SyncState(counts: Dictionary(
+            uniqueKeysWithValues: (0..<1_000).map { ("r\($0)\u{1F}词", 1) }))
+        var plus999 = remote
+        for index in 0..<999 { plus999.counts["n\(index)\u{1F}词"] = 1 }
+        try check(GbrianSync.gate(outgoing: plus999, outgoingBytes: bytes(plus999), remote: remote, remoteBytes: bytes(remote)) == nil,
+                  "modest growth blocked")
+        var plus1001 = plus999
+        plus1001.counts["x0\u{1F}词"] = 1
+        plus1001.counts["x1\u{1F}词"] = 1
+        try check(GbrianSync.gate(outgoing: plus1001, outgoingBytes: bytes(plus1001), remote: remote, remoteBytes: bytes(remote)) != nil,
+                  "entry growth not blocked")
+        try check(GbrianSync.gate(outgoing: plus999, outgoingBytes: bytes(remote) + GbrianSync.Gate.maxGrowthBytes + 1,
+                                  remote: remote, remoteBytes: bytes(remote)) != nil,
+                  "byte growth not blocked")
+
+        try check(GbrianSync.parseState(#"{"version":3,"updatedAt":"x","counts":{"nh\u001f你好":2}}"#)?.counts["nh\u{1F}你好"] == 2,
+                  "gbrain v3 rejected")
+        try check(GbrianSync.parseState(#"{"version":4,"updatedAt":"x","counts":{}}"#) == nil,
+                  "unknown gbrain version accepted")
+        guard let page = GbrianSync.pageContent(for: mirror, updatedAt: Date(timeIntervalSince1970: 0)) else {
+            throw Failure(message: "mirror page failed to encode")
+        }
+        try check(GbrianSync.parseState(page) == mirror, "mirror page does not round-trip")
+        print("PASS preference migration, host affinity, aliases, decay, correction, gbrain mirror/gate")
     }
 }

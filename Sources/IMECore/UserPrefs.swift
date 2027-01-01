@@ -71,10 +71,121 @@ public enum UserPrefs {
         get { bool("LiquidClipboardHotwords", default: true) }
         set { UserDefaults.standard.set(newValue, forKey: "LiquidClipboardHotwords") }
     }
+    /// 联网热词（仅单向拉取公开热榜与科技/AI热词，绝不上传用户输入；默认开）
+    public static var trendingHotwordsEnabled: Bool {
+        get { bool("LiquidTrendingHotwords", default: true) }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidTrendingHotwords") }
+    }
+    /// 联网热词刷新间隔（小时，1...48；默认 6 小时）
+    public static var trendingHotwordsRefreshHours: Int {
+        get {
+            let stored = UserDefaults.standard.object(forKey: "LiquidTrendingHotwordsRefreshHours") as? Int
+            return max(1, min(48, stored ?? 6))
+        }
+        set { UserDefaults.standard.set(max(1, min(48, newValue)), forKey: "LiquidTrendingHotwordsRefreshHours") }
+    }
     /// 场景化路由（按编程/聊天/文档自动微调候选与 AI 提示；默认开）
     public static var sceneRoutingEnabled: Bool {
         get { bool("LiquidSceneRouting", default: true) }
         set { UserDefaults.standard.set(newValue, forKey: "LiquidSceneRouting") }
+    }
+    /// 语音输入总开关（默认开）
+    public static var voiceEnabled: Bool {
+        get { bool("LiquidVoiceEnabled", default: true) }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidVoiceEnabled") }
+    }
+    /// 语音触发方式（默认 F5 短按 + 长按右 Option 并行）
+    public static var voiceTriggerMode: VoiceTriggerMode {
+        get {
+            let raw = UserDefaults.standard.string(forKey: "LiquidVoiceTriggerMode") ?? ""
+            return VoiceTriggerMode(rawValue: raw) ?? .f5AndRightOption
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "LiquidVoiceTriggerMode") }
+    }
+    /// 默认语音处理模式（默认智能润色）
+    public static var voiceDefaultMode: VoiceMode {
+        get {
+            let raw = UserDefaults.standard.string(forKey: "LiquidVoiceDefaultMode") ?? ""
+            return VoiceMode(rawValue: raw) ?? .polish
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "LiquidVoiceDefaultMode") }
+    }
+    /// 语音识别语言（auto / zh-CN / zh-TW / en-US；默认 auto 以支持中英混说）
+    public static var voiceLocaleID: String {
+        get { UserDefaults.standard.string(forKey: "LiquidVoiceLocaleID") ?? "auto" }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidVoiceLocaleID") }
+    }
+    /// 语音上屏风格（默认悬浮胶囊实时预览 + 松手自动上屏，可在设置切回光标实时内联）
+    public static var voiceInputStyle: VoiceInputStyle {
+        get {
+            let raw = UserDefaults.standard.string(forKey: "LiquidVoiceInputStyle")
+            return VoiceInputStyle.fromStored(raw)
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "LiquidVoiceInputStyle") }
+    }
+    /// 本地语音润色后端（自动优先本地 MLX -> Ollama -> AFM3）
+    public static var voicePolishEngine: VoicePolishEngine {
+        get {
+            let raw = UserDefaults.standard.string(forKey: "LiquidVoicePolishEngine") ?? ""
+            return VoicePolishEngine(rawValue: raw) ?? .auto
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "LiquidVoicePolishEngine") }
+    }
+    /// 本地 MLX 润色模型 ID
+    public static var voiceMLXPolishModel: String {
+        get { UserDefaults.standard.string(forKey: "LiquidVoiceMLXPolishModel") ?? "mlx-community/Qwen3-4B-Instruct-2507-4bit" }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidVoiceMLXPolishModel") }
+    }
+    /// 本地 Ollama / OpenAI 兼容端点 Base URL
+    public static var voiceLocalOpenAIBaseURL: String {
+        get { UserDefaults.standard.string(forKey: "LiquidVoiceLocalOpenAIBaseURL") ?? "http://127.0.0.1:11434/v1" }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidVoiceLocalOpenAIBaseURL") }
+    }
+    /// 本地 Ollama / OpenAI 兼容模型名
+    public static var voiceLocalOpenAIModel: String {
+        get { UserDefaults.standard.string(forKey: "LiquidVoiceLocalOpenAIModel") ?? "qwen3:4b" }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidVoiceLocalOpenAIModel") }
+    }
+    /// 强制全本地语音模式（开启时即使配置了云端 AI，语音也绝不走网络；默认开）
+    public static var voiceForceLocal: Bool {
+        get { bool("LiquidVoiceForceLocal", default: true) }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidVoiceForceLocal") }
+    }
+    /// 语音自适应学习开关（记录特殊词汇/修改样本/语气偏好，受 PrivacyGuard 守卫；默认开）
+    public static var voiceAdaptiveLearning: Bool {
+        get { bool("LiquidVoiceAdaptiveLearning", default: true) }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidVoiceAdaptiveLearning") }
+    }
+    /// 语音润色基础超时（2.0–15.0s，默认 5.0s；运行时还会按字数动态增加预算）
+    public static var voicePostProcessTimeout: TimeInterval {
+        get {
+            let val = UserDefaults.standard.object(forKey: "LiquidVoiceTimeout") as? Double ?? 5.0
+            return min(15.0, max(2.0, val))
+        }
+        set {
+            UserDefaults.standard.set(min(15.0, max(2.0, newValue)), forKey: "LiquidVoiceTimeout")
+        }
+    }
+    /// 启动时不再自动弹出语音权限引导（默认 false）
+    public static var voiceOnboardingDismissed: Bool {
+        get { bool("LiquidVoiceOnboardingDismissed", default: false) }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidVoiceOnboardingDismissed") }
+    }
+    /// 本地语音识别引擎（默认 16GB+ 内存走 Qwen3-ASR 1.7B 8bit，否则 0.6B 8bit）
+    public static var voiceASREngine: VoiceASREngine {
+        get {
+            let raw = UserDefaults.standard.string(forKey: "LiquidVoiceASREngine") ?? ""
+            if let matched = VoiceASREngine(rawValue: raw) { return matched }
+            return ProcessInfo.processInfo.physicalMemory >= 16_000_000_000
+                ? .qwen3ASR1_7B
+                : .qwen3ASR0_6B
+        }
+        set { UserDefaults.standard.set(newValue.rawValue, forKey: "LiquidVoiceASREngine") }
+    }
+    /// 蓝牙耳机连接时优先使用本机宽频麦克风（音质更清、避免切到低音质 HFP 通话模式）
+    public static var voicePreferBuiltInMic: Bool {
+        get { bool("LiquidVoicePreferBuiltInMic", default: true) }
+        set { UserDefaults.standard.set(newValue, forKey: "LiquidVoicePreferBuiltInMic") }
     }
     /// 用户词频乘法 + 用户词库最高档(默认开;关 = 词典权重原样,学习数据保留)
     public static var userFreq: Bool { bool("AFMUserFreqEnabled", default: true) }

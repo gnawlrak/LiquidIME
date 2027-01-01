@@ -18,7 +18,9 @@ struct GbrianNameMatch: Equatable {
 
 /// gbrain 是本地 Postgres + MCP 服务，输入法不在按键热路径里同步调它：
 /// - 人名启动/每 5 分钟异步拉取，内存索引实时匹配；
-/// - 输入习惯先写 PersonalRanking（本地立即生效），3 秒防抖后异步合并到 gbrain 页面。
+/// - 输入习惯先写 PersonalRanking（本地立即生效）；镜像到 gbrain 只在启动/每 5 分钟定时器/手动时合并，
+///   只带 top N 子集，写前过闸门——单次条目、体积或相对远端的增量超限就整次放弃，不写不重试。
+///   gbrain 每次 put 都把整页存进 page_versions + persistence_requests，全量高频写曾在 21 天里堆出 2.4 GB。
 final class GbrianSync {
     static let shared = GbrianSync()
 
@@ -32,12 +34,31 @@ final class GbrianSync {
         let people: [GbrianName]
     }
 
+    /// v3 = 裁剪后的镜像子集；旧版只认 1...2，读到 v3 会拒绝解析而不写回，降级也不会再把全量灌回去
+    private static let payloadVersion = 3
+
     private struct HabitPayload: Codable {
         let version: Int
         let updatedAt: String
         let counts: [String: Int]
         let lastChoices: [String: String]?
         let phrases: [String: String]?
+    }
+
+    enum SyncOutcome: Equatable {
+        case pushed
+        case unchanged
+        case blocked(String)
+        case failed(String)
+
+        var message: String {
+            switch self {
+            case .pushed: return "gbrain 同步完成：已写回镜像。"
+            case .unchanged: return "gbrain 同步完成：远端已是最新。"
+            case .blocked(let reason): return "gbrain 同步已拦截：\(reason)"
+            case .failed(let reason): return "gbrain 同步失败：\(reason)"
+            }
+        }
     }
 
     private struct ProcessResult {
@@ -57,9 +78,11 @@ final class GbrianSync {
     private var namesRefreshScheduled = false
     private var started = false
     private var refreshTimer: DispatchSourceTimer?
-    private var pushTimer: DispatchSourceTimer?
     private var syncInFlight = false
+    private var syncWaiters: [(String) -> Void] = []   // queue 内：手动同步挂到进行中的一轮上
     private var lastHabitPullAt: Date = .distantPast
+    /// 最近一轮习惯同步结果（main 线程读写），设置页据此显示拦截原因
+    private(set) var lastOutcome: SyncOutcome?
 
     static var isEnabled: Bool {
         if let raw = ProcessInfo.processInfo.environment["LIQUID_GBRAIN_ENABLED"]?
@@ -86,6 +109,7 @@ final class GbrianSync {
     }
 
     var nameCount: Int { people.count }
+    var cachedDisplayNames: [String] { people.map(\.display) }
 
     func start() {
         guard Self.isEnabled, !started else { return }
@@ -137,25 +161,11 @@ final class GbrianSync {
         return (exact, mixed)
     }
 
+    /// 选词只负责确保同步循环已启动；推送统一由 5 分钟定时器在后台合并，不再按次防抖触发——
+    /// 旧版每选一词停手 3 秒就整页 put 一次，一天写出 400 个全量版本。
     func recordSelection(input: String, candidate: String) {
         guard Self.isEnabled, !input.isEmpty, !candidate.isEmpty else { return }
         start()
-        DispatchQueue.main.async { [weak self] in
-            self?.scheduleHabitSync()
-        }
-    }
-
-    private func scheduleHabitSync() {
-        pushTimer?.cancel()
-        let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 3)
-        timer.setEventHandler { [weak self] in
-            timer.cancel()
-            self?.pushTimer = nil
-            self?.queue.async { self?.syncHabitsNow() }
-        }
-        timer.resume()
-        pushTimer = timer
     }
 
     // MARK: - 人名
@@ -181,11 +191,22 @@ final class GbrianSync {
         refreshNames(force: true)
     }
 
+    /// 只拉不推：activateServer 每切一次 App 都会调它，不能借道触发写入。
     func pullHabitsIfNeeded() {
         guard Self.isEnabled else { return }
         guard Date().timeIntervalSince(lastHabitPullAt) >= 60 else { return }
         lastHabitPullAt = Date()
-        queue.async { [weak self] in self?.syncHabitsNow() }
+        queue.async { [weak self] in self?.pullHabitsNow() }
+    }
+
+    /// 手动「立即同步」：完整走一轮 拉 → 合并 → 裁剪 → 闸门 → 写，结果回传设置页（main 线程）。
+    func syncNow(completion: ((String) -> Void)? = nil) {
+        guard Self.isEnabled else {
+            DispatchQueue.main.async { completion?("gbrain 同步未启用。") }
+            return
+        }
+        start()
+        queue.async { [weak self] in self?.syncHabitsNow(completion: completion) }
     }
 
     private func refreshNamesNow() {
@@ -411,22 +432,74 @@ final class GbrianSync {
 
     // MARK: - 输入习惯
 
-    private func syncHabitsNow() {
+    /// 只拉不推的路径（activateServer 触发）：把远端合并进本地，绝不写回。
+    private func pullHabitsNow() {
         guard !syncInFlight else { return }
         syncInFlight = true
-        defer { syncInFlight = false }
-
-        let local = DispatchQueue.main.sync { PersonalRanking.shared.syncState }
-        guard let remote = fetchRemoteHabits() else { return }
-        let merged = Self.merge(local, remote)
-        if merged != remote, !putHabits(merged) {
-            DebugLog.log("Gbrian 习惯写入失败 local=\(local.counts.count) remote=\(remote.counts.count)")
-            return
+        DispatchQueue.main.async { [weak self] in
+            let local = PersonalRanking.shared.syncState
+            guard let self else { return }
+            self.queue.async { [weak self] in
+                guard let self else { return }
+                defer { self.syncInFlight = false }
+                guard let remote = self.fetchRemoteHabits() else { return }
+                let merged = Self.merge(local, remote)
+                if merged != local {
+                    DispatchQueue.main.async { _ = PersonalRanking.shared.merge(merged) }
+                }
+            }
         }
+    }
+
+    /// 启动/定时器/手动共用。进行中再有请求就把回调挂到这一轮上，结束后一起回报。
+    private func syncHabitsNow(completion: ((String) -> Void)? = nil) {
+        if let completion { syncWaiters.append(completion) }
+        guard !syncInFlight else { return }
+        syncInFlight = true
+        DispatchQueue.main.async { [weak self] in
+            let local = PersonalRanking.shared.syncState
+            guard let self else { return }
+            self.queue.async { [weak self] in
+                guard let self else { return }
+                let outcome = self.completeHabitSync(local: local)
+                self.syncInFlight = false
+                let waiters = self.syncWaiters
+                self.syncWaiters = []
+                DispatchQueue.main.async {
+                    self.lastOutcome = outcome
+                    let message = outcome.message
+                    waiters.forEach { $0(message) }
+                }
+            }
+        }
+    }
+
+    private func completeHabitSync(local: PersonalRanking.SyncState) -> SyncOutcome {
+        guard let remote = fetchRemoteHabits() else { return .failed("读取 liquid/ime-habits 失败") }
+        let merged = Self.merge(local, remote)
         if merged != local {
             DispatchQueue.main.async { _ = PersonalRanking.shared.merge(merged) }
         }
-        DebugLog.log("Gbrian 习惯同步 local=\(local.counts.count) remote=\(remote.counts.count) merged=\(merged.counts.count)")
+        // 先裁剪再比对：远端若是旧版全量页，这里会用镜像把它换小（增量为负，闸门放行）
+        let outgoing = Self.mirror(of: merged)
+        guard outgoing != remote else { return .unchanged }
+        guard let outgoingBytes = Self.pageContent(for: outgoing, updatedAt: Self.probeDate)?.utf8.count,
+              let remoteBytes = Self.pageContent(for: remote, updatedAt: Self.probeDate)?.utf8.count else {
+            return .failed("镜像编码失败")
+        }
+        if let reason = Self.gate(
+            outgoing: outgoing, outgoingBytes: outgoingBytes,
+            remote: remote, remoteBytes: remoteBytes)
+        {
+            DebugLog.error("Gbrian 习惯同步已拦截：\(reason)")
+            return .blocked(reason)
+        }
+        guard putHabits(outgoing) else {
+            DebugLog.log("Gbrian 习惯写入失败 local=\(local.counts.count) remote=\(remote.counts.count)")
+            return .failed("写入 liquid/ime-habits 失败")
+        }
+        DebugLog.log("Gbrian 习惯同步 local=\(local.counts.count) remote=\(remote.counts.count) 镜像=\(outgoing.entryCount) 条/\(outgoingBytes) B")
+        return .pushed
     }
 
     private func fetchRemoteHabits() -> PersonalRanking.SyncState? {
@@ -439,32 +512,9 @@ final class GbrianSync {
     }
 
     private func putHabits(_ state: PersonalRanking.SyncState) -> Bool {
-        guard !state.isEmpty else { return true }
-        let payload = HabitPayload(
-            version: 2,
-            updatedAt: ISO8601DateFormatter().string(from: Date()),
-            counts: state.counts,
-            lastChoices: state.lastChoices,
-            phrases: state.phrases)
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
-        guard let data = try? encoder.encode(payload),
-              let json = String(data: data, encoding: .utf8) else { return false }
-        let content = """
-        ---
-        type: note
-        title: Liquid IME Habits
-        ---
-
-        # Liquid IME Habits
-
-        由 Liquid 输入法自动同步。这里记录累计次数、最近选择和个人短语，用于跨设备恢复个人调频。
-        不要手动编辑 JSON 块；下一次同步会合并并重写它。
-
-        ```json
-        \(json)
-        ```
-        """
+        guard !state.isEmpty, let content = Self.pageContent(for: state, updatedAt: Date()) else {
+            return false
+        }
         guard let result = Self.runGBrain(
             ["put", pageSlug, "--force", "--content-origin", "inferred",
              "--reason", "Liquid IME habit sync"],
@@ -489,7 +539,7 @@ final class GbrianSync {
         }
         guard let data = json.data(using: .utf8),
               let payload = try? JSONDecoder().decode(HabitPayload.self, from: data),
-              (1...2).contains(payload.version),
+              (1...payloadVersion).contains(payload.version),
               payload.counts.allSatisfy({ $0.key.contains("\u{1F}") && !$0.key.contains("\0") && $0.value >= 0 }),
               (payload.lastChoices ?? [:]).allSatisfy({ !$0.key.isEmpty && $0.key.count <= 40 && !$0.value.isEmpty && $0.value.count <= 80 }),
               (payload.phrases ?? [:]).allSatisfy({ !$0.key.isEmpty && $0.key.count <= 40 && !$0.value.isEmpty && $0.value.count <= 80 }) else {
@@ -516,6 +566,100 @@ final class GbrianSync {
         }
         return result
     }
+
+    // MARK: - 镜像与闸门
+
+    /// 镜像上限：本地 PersonalRanking 保留全量，gbrain 页面只带最有调频价值的子集。
+    /// 2027-01-01 实测本地 27k 条 / 956 KB；counts 里 83% 只选过 1 次，对调频几乎没有贡献
+    /// （count=1 只计 1 分，lastChoice 加成 120），却占了大半体积。
+    enum Mirror {
+        static let maxCounts = 1_000
+        static let maxLastChoices = 1_000
+        static let maxPhrases = 500
+    }
+
+    /// 兜底闸门：任一超限即整次放弃 put（不写、不重试、不拆批）。正常镜像约 2,500 条 / 65 KB，
+    /// 硬上限留了 3 倍余量；增量上限只在远端非空时生效，首次播种允许一次写满（仍受硬上限约束）。
+    enum Gate {
+        static let maxEntries = 4_000
+        static let maxBytes = 200_000
+        static let maxGrowthEntries = 1_000
+        static let maxGrowthBytes = 96_000
+    }
+
+    /// 取 top N：按对应次数降序，同次数按 key 升序——确定性优先，集合不变就不产生无谓的 put。
+    static func mirror(of state: PersonalRanking.SyncState) -> PersonalRanking.SyncState {
+        func rank(_ key: String, _ value: String) -> Int {
+            state.counts[PersonalRanking.entryKey(key, value)] ?? 0
+        }
+        func top<Value>(
+            _ dict: [String: Value], limit: Int, rank ordered: ((key: String, value: Value)) -> Int
+        ) -> [String: Value] {
+            dict.sorted { lhs, rhs in
+                let l = ordered(lhs), r = ordered(rhs)
+                return l != r ? l > r : lhs.key < rhs.key
+            }.prefix(limit).reduce(into: [String: Value]()) { $0[$1.key] = $1.value }
+        }
+        return PersonalRanking.SyncState(
+            counts: top(state.counts, limit: Mirror.maxCounts) { $0.value },
+            lastChoices: top(state.lastChoices, limit: Mirror.maxLastChoices) { rank($0.key, $0.value) },
+            phrases: top(state.phrases, limit: Mirror.maxPhrases) { rank($0.key, $0.value) })
+    }
+
+    /// 返回拦截原因；nil = 放行。
+    static func gate(
+        outgoing: PersonalRanking.SyncState, outgoingBytes: Int,
+        remote: PersonalRanking.SyncState, remoteBytes: Int
+    ) -> String? {
+        let entries = outgoing.entryCount
+        if entries > Gate.maxEntries {
+            return "镜像 \(entries) 条超过硬上限 \(Gate.maxEntries) 条"
+        }
+        if outgoingBytes > Gate.maxBytes {
+            return "镜像 \(outgoingBytes / 1024) KB 超过硬上限 \(Gate.maxBytes / 1024) KB"
+        }
+        guard !remote.isEmpty else { return nil }
+        let newEntries = entries - remote.entryCount
+        if newEntries > Gate.maxGrowthEntries {
+            return "单次新增 \(newEntries) 条超过上限 \(Gate.maxGrowthEntries) 条"
+        }
+        let newBytes = outgoingBytes - remoteBytes
+        if newBytes > Gate.maxGrowthBytes {
+            return "单次新增 \(newBytes / 1024) KB 超过上限 \(Gate.maxGrowthBytes / 1024) KB"
+        }
+        return nil
+    }
+
+    /// 写入 gbrain 的整页内容；闸门也用它量实际字节数（updatedAt 定长，不影响比对）
+    static func pageContent(for state: PersonalRanking.SyncState, updatedAt: Date) -> String? {
+        let payload = HabitPayload(
+            version: payloadVersion,
+            updatedAt: ISO8601DateFormatter().string(from: updatedAt),
+            counts: state.counts,
+            lastChoices: state.lastChoices,
+            phrases: state.phrases)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        guard let data = try? encoder.encode(payload),
+              let json = String(data: data, encoding: .utf8) else { return nil }
+        return """
+        ---
+        type: note
+        title: Liquid IME Habits
+        ---
+
+        # Liquid IME Habits
+
+        由 Liquid 输入法自动同步。这里只保存本地选词记录里最有调频价值的子集（次数 top \(Mirror.maxCounts)、最近选择 top \(Mirror.maxLastChoices)、短语 top \(Mirror.maxPhrases)），用于跨设备恢复个人调频，不是全量。
+        不要手动编辑 JSON 块；下一次同步会合并并重写它。
+
+        ```json
+        \(json)
+        ```
+        """
+    }
+
+    private static let probeDate = Date(timeIntervalSince1970: 0)
 
     // MARK: - 子进程
 

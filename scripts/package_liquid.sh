@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 
 swift build -c release --product afm-input ${=SWIFT_BUILD_FLAGS:-}
 
-APP="build/Liquid.app"
+APP="build/LiquidIME.app"
 if [[ -d "$APP" ]]; then
     # 旧 build 挪进 /tmp 暂存而非废纸篓:废纸篓会被 LaunchServices 扫描注册,同 bundle id 的
     # 旧图标(旧版「液」512pt)会劫持切输入法弹层的图标解析,表现为 HUD 图标巨大无比
@@ -32,7 +32,7 @@ else
 fi
 
 RIME_SRC="/Library/Input Methods/Squirrel.app/Contents/Frameworks"
-[[ -f "$RIME_SRC/librime.1.dylib" ]] || RIME_SRC="../Vendor/rime"
+[[ -f "$RIME_SRC/librime.1.dylib" ]] || RIME_SRC="Vendor/rime"
 mkdir -p "$APP/Contents/Frameworks"
 cp "$RIME_SRC/librime.1.dylib" "$APP/Contents/Frameworks/"
 if [[ -d "$RIME_SRC/rime-plugins" ]]; then
@@ -45,6 +45,15 @@ if [[ -f Data/logo.png ]]; then
     # 尺寸处理不可靠,大像素页曾被当点数渲染成巨无霸;PDF 是本机实测正常的唯一结构
     cp build/icon.pdf "$APP/Contents/Resources/icon.pdf"
     cp build/menu_icon.pdf "$APP/Contents/Resources/menu_icon.pdf"
+fi
+if [[ -f Data/voice/qwen_asr_server.py ]]; then
+    cp Data/voice/qwen_asr_server.py "$APP/Contents/Resources/qwen_asr_server.py"
+fi
+if [[ -f scripts/setup_qwen_asr.sh ]]; then
+    cp scripts/setup_qwen_asr.sh "$APP/Contents/Resources/setup_qwen_asr.sh"
+    chmod +x "$APP/Contents/Resources/setup_qwen_asr.sh"
+fi
+if [[ -f build/icon_16.png ]]; then
 
     # App 图标 icns 封顶 256px(WeType/Squirrel 同款,NSImage 自然尺寸 128pt)
     ICONSET="build/Liquid.iconset"
@@ -65,8 +74,8 @@ fi
 for lproj in zh-Hans en; do
     mkdir -p "$APP/Contents/Resources/$lproj.lproj"
     cat > "$APP/Contents/Resources/$lproj.lproj/InfoPlist.strings" <<'STRINGS'
-"com.gnawlrak.inputmethod.liquid" = "Liquid";
-"com.gnawlrak.inputmethod.liquid.Hans" = "Liquid";
+"com.gnawlrak.inputmethod.liquidime" = "LiquidIME";
+"com.gnawlrak.inputmethod.liquidime.Hans" = "LiquidIME";
 STRINGS
 done
 
@@ -78,10 +87,10 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
     <key>LSMinimumSystemVersion</key><string>26.0</string>
     <key>CFBundleDevelopmentRegion</key><string>zh-Hans</string>
 	<key>CFBundleExecutable</key><string>LiquidInput</string>
-	<key>CFBundleIdentifier</key><string>com.gnawlrak.inputmethod.liquid</string>
+	<key>CFBundleIdentifier</key><string>com.gnawlrak.inputmethod.liquidime</string>
 	<key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
-	<key>CFBundleName</key><string>Liquid</string>
-	<key>CFBundleDisplayName</key><string>Liquid</string>
+	<key>CFBundleName</key><string>LiquidIME</string>
+	<key>CFBundleDisplayName</key><string>LiquidIME</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
 	<key>CFBundleShortVersionString</key><string>0.3.2</string>
 	<key>CFBundleVersion</key><string>6</string>
@@ -92,7 +101,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 	<key>LSUIElement</key><true/>
 	<key>TICapsLockLanguageSwitchCapable</key><true/>
 	<key>NSContactsUsageDescription</key><string>用于按拼音联想本机通讯录中的联系人姓名（仅在您主动授权后读取，不会上传）。</string>
-	<key>InputMethodConnectionName</key><string>com.gnawlrak.inputmethod.liquid_Connection</string>
+	<key>NSMicrophoneUsageDescription</key><string>用于采集本地语音输入音频（仅本地识别，不上传录音）。</string>
+	<key>NSSpeechRecognitionUsageDescription</key><string>用于调用 macOS 端侧语音识别引擎转写语音。</string>
+	<key>InputMethodConnectionName</key><string>com.gnawlrak.inputmethod.liquidime_Connection</string>
 	<key>InputMethodServerControllerClass</key><string>afm_input.InputController</string>
 	<key>TISIntendedLanguage</key><string>zh-Hans</string>
 	<key>tsInputMethodCharacterRepertoireKey</key><array><string>Hans</string></array>
@@ -101,9 +112,9 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 	<dict>
 		<key>tsInputModeListKey</key>
 		<dict>
-			<key>com.gnawlrak.inputmethod.liquid.Hans</key>
+			<key>com.gnawlrak.inputmethod.liquidime.Hans</key>
 			<dict>
-				<key>TISInputSourceID</key><string>com.gnawlrak.inputmethod.liquid.Hans</string>
+				<key>TISInputSourceID</key><string>com.gnawlrak.inputmethod.liquidime.Hans</string>
 				<key>TISIntendedLanguage</key><string>zh-Hans</string>
 				<key>tsInputModeMenuIconFileKey</key><string>menu_icon.pdf</string>
 				<key>tsInputModeAlternateMenuIconFileKey</key><string>menu_icon.pdf</string>
@@ -117,11 +128,24 @@ cat > "$APP/Contents/Info.plist" <<'PLIST'
 			</dict>
 		</dict>
 		<key>tsVisibleInputModeOrderedArrayKey</key>
-		<array><string>com.gnawlrak.inputmethod.liquid.Hans</string></array>
+		<array><string>com.gnawlrak.inputmethod.liquidime.Hans</string></array>
 	</dict>
 </dict>
 </plist>
 PLIST
 
-codesign --force --sign - --timestamp=none "$APP"
-echo "Built $APP"
+# 统一放开读权限:源码若从 ExFAT 同步到内置盘(rsync -a 保留 700),cp 会把 700 原样带进 bundle;
+# 装进 /Library 后是 root:700,输入法进程读不了自己的 librime/词库 → "打不出字",TIS 选中还会报 -50(2027-01-02)
+chmod -R a+rX "$APP"
+
+SIGN_ID="${LIQUID_SIGN_IDENTITY:-}"
+if [[ -z "$SIGN_ID" ]]; then
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+        | awk -F'"' '/Developer ID Application|Apple Development|AFM-IME-Dev/{print $2; exit}')"
+    [[ -n "$SIGN_ID" ]] || SIGN_ID="-"
+fi
+find "$APP/Contents/Frameworks" -type f -name "*.dylib" 2>/dev/null | while read -r dylib; do
+    codesign --force --sign "$SIGN_ID" --timestamp=none "$dylib"
+done
+codesign --force --sign "$SIGN_ID" --timestamp=none "$APP"
+echo "Built $APP (signed with: $SIGN_ID)"

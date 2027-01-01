@@ -31,6 +31,7 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self.checkFooter() }
         } else if CommandLine.arguments.contains("--stress") {
             runMotionDemo()
+            if CommandLine.arguments.contains("--flicker-backdrop") { runBackdropFlicker() }
         } else if CommandLine.arguments.contains("--demo") {
             Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
                 self?.expanded.toggle()
@@ -158,6 +159,16 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    /// 幽灵网格回归检查(配合 --stress):压测结束、候选条收起静止后,让候选窗背后的背景
+    /// 以 ~8Hz 反复变色,逼窗口服务端不断重新合成玻璃背面——静止态若还挂着旧展开内容的服务端缓存,会被甩上屏
+    private func runBackdropFlicker() {
+        for tick in 0..<40 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6.5 + Double(tick) * 0.12) { [weak self] in
+                self?.backdrop?.backgroundColor = tick % 2 == 0 ? .red : .windowBackgroundColor
+            }
+        }
+    }
+
     private func showPreview() {
         let grouped = CommandLine.arguments.contains("--grouped") && selectedCategory == .radical
         let selectCategory: (GridCategory) -> Void = { [weak self] category in
@@ -204,16 +215,23 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let barItems = (0..<8).map { index in
             CandidateItem(index: index, text: texts[(index + sample) % texts.count], isAI: sample % 2 == 1 && index == 3)
         }
-        let gridTexts = ["明天", "空气", "苹果", "应用", "可以", "测试", "候选", "词频", "水滴", "网格"]
+        // 与真实引擎同一契约:网格首行 = 候选条那一行(词频网格首行按候选条排法,展开前后词不换位)
+        let gridTexts = texts + ["空气", "苹果", "应用", "可以", "测试", "候选", "词频", "水滴"]
         let gridItems = (0..<30).map { index in
             CandidateItem(index: index, text: gridTexts[index % gridTexts.count], isAI: false)
         }
         c.show(barItems: barItems, barSelectedIndex: 0,
-               gridItems: gridItems, gridSelectedIndex: -1,
+               gridItems: gridItems, gridSelectedIndex: expanded ? 0 : -1,
                expanded: expanded,
                droplet: CandidateDropletModel.shared,
                caretRect: caret,
                selectedCategory: selectedCategory,
+               // 与 InputController.renderGrid 同理:首行按候选条排法未接线(gridBarFirstRow),展开态各行统一等宽
+               barFirstRowCount: InputController.gridBarFirstRow
+                   ? CandidateFlowLayout.barRowCount(
+                       texts: barItems.map(\.text), fontSize: UserPrefs.candidateFontSize,
+                       contentWidth: CandidatePanelLayout.preferredWidth - 2 * CandidatePanelLayout.insetH)
+                   : 0,
                onSelectCategory: selectCategory,
                onSelectBar: { _ in },
                onSelectGrid: { _ in },
@@ -226,6 +244,70 @@ final class PreviewDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
 // CLI 安装器模式(参考 squirrel --register-input-source 等)
 let cliArgs = CommandLine.arguments
+if cliArgs.dropFirst().first == "--voice-selftest" {
+    do {
+        try VoiceSelfTest.run()
+        exit(0)
+    } catch {
+        fputs("FAIL: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+}
+if cliArgs.dropFirst().first == "--trending-selftest" {
+    do {
+        try TrendingHotwordsSelfTest.runOffline()
+        exit(0)
+    } catch {
+        fputs("FAIL: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+}
+if cliArgs.dropFirst().first == "--trending-fetch-test" {
+    do {
+        try TrendingHotwordsSelfTest.runLiveFetch()
+        exit(0)
+    } catch {
+        fputs("FAIL: \(error.localizedDescription)\n", stderr)
+        exit(1)
+    }
+}
+if cliArgs.dropFirst().first == "--render-voice-hud" {
+    let outPath = cliArgs.dropFirst(2).first ?? "/tmp/liquid-voice-hud.png"
+    let ok = MainActor.assumeIsolated { VoiceHUDWindowController.renderPreviewPNG(to: outPath) }
+    if ok {
+        print("rendered \(outPath)")
+        exit(0)
+    } else {
+        fputs("FAIL: render-voice-hud\n", stderr)
+        exit(1)
+    }
+}
+if cliArgs.dropFirst().first == "--render-onboarding" {
+    let outPath = cliArgs.dropFirst(2).first ?? "/tmp/liquid-onboarding.png"
+    let ok = MainActor.assumeIsolated { PermissionOnboardingWindowController.renderPreviewPNG(to: outPath) }
+    if ok {
+        print("rendered \(outPath)")
+        exit(0)
+    } else {
+        fputs("FAIL: render-onboarding\n", stderr)
+        exit(1)
+    }
+}
+if cliArgs.dropFirst().first == "--render-personalization" {
+    let outPath = cliArgs.dropFirst(2).first ?? "/tmp/liquid-personalization.png"
+    let ok = MainActor.assumeIsolated { PersonalizationTabView.renderPreviewPNG(to: outPath) }
+    if ok {
+        print("rendered \(outPath)")
+        exit(0)
+    } else {
+        fputs("FAIL: render-personalization\n", stderr)
+        exit(1)
+    }
+}
+if cliArgs.dropFirst().first == "--probe-f5" {
+    VoiceTriggerMonitor.runF5Probe(seconds: 5)
+    exit(0)
+}
 if cliArgs.dropFirst().first == "--privacy-selftest" {
     do {
         try PrivacyAndFeatureSelfTest.run()
@@ -350,10 +432,13 @@ if cliArgs.count > 2, cliArgs[1] == "--gbrain-match" {
 }
 
 if cliArgs.count > 1, cliArgs[1] == "--gbrain-sync" {
-    GbrianSync.shared.start()
-    RunLoop.current.run(until: Date().addingTimeInterval(8))
-    print("gbrain names=\(GbrianSync.shared.nameCount) localHabits=\(PersonalRanking.shared.entryCount)")
-    exit(0)
+    GbrianSync.shared.syncNow { message in
+        print("\(message) names=\(GbrianSync.shared.nameCount) localHabits=\(PersonalRanking.shared.entryCount)")
+        exit(0)
+    }
+    RunLoop.current.run(until: Date().addingTimeInterval(60))
+    print("gbrain 同步超时 names=\(GbrianSync.shared.nameCount) localHabits=\(PersonalRanking.shared.entryCount)")
+    exit(1)
 }
 
 func rimeKeycodes(for text: String) -> [UInt16] {
@@ -485,7 +570,7 @@ if cliArgs.count > 2, cliArgs[1] == "--fm-rerank" {
         let (flat, _) = RimeEngine.shared.collectCandidates(session, maxPages: 6)
         var seen = Set<String>()
         let candidates = flat.map(\.text).filter {
-            seen.insert($0).inserted && !CharMetaStore.shared.isEmoji($0)
+            seen.insert($0).inserted && !CharMetaStore.isEmoji($0)
         }
         print("\(word): candidates=\(candidates.count) first=\(candidates.prefix(10).joined(separator: "/"))")
         let semaphore = DispatchSemaphore(value: 0)
@@ -824,6 +909,8 @@ if cliArgs.count > 1 {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var server: IMKServer?
     func applicationWillTerminate(_ notification: Notification) {
+        VoiceTriggerMonitor.shared.stop()
+        QwenASRLocalClient.shared.shutdown()
         InputController.stopObservingInputSourceChanges()
         PersonalRanking.shared.flush()
     }
@@ -850,12 +937,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let connName = (Bundle.main.object(forInfoDictionaryKey: "InputMethodConnectionName") as? String) ?? "AFMInput_Connection"
         server = IMKServer(name: connName, bundleIdentifier: Bundle.main.bundleIdentifier)
         InputController.startObservingInputSourceChanges()
+        InputController.ensureVoiceMonitorWired()
+        if UserPrefs.voiceEnabled,
+           UserPrefs.voiceASREngine.isQwen,
+           QwenASRLocalClient.shared.isInstalled {
+            QwenASRLocalClient.shared.ensureRunning(modelID: UserPrefs.voiceASREngine.rawValue)
+        }
+        if UserPrefs.trendingHotwordsEnabled {
+            TrendingHotwordsStore.shared.refreshIfNeeded()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) {
             let report = DependencyChecker.check()
             DebugLog.log("依赖自检: healthy=\(report.allHealthy)\n\(report.summaryText)")
             if !report.allHealthy,
                ProcessInfo.processInfo.environment["LIQUID_DISABLE_STARTUP_ALERT"] != "1" {
                 DependencyChecker.showAlert()
+            } else {
+                PermissionOnboardingWindowController.shared.showIfNeededOnStartup()
             }
         }
         DispatchQueue.global(qos: .utility).async { _ = CharMetaStore.shared } // 预加载部首/笔画/拆字索引

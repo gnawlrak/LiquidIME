@@ -1,0 +1,7 @@
+module CRime {
+    // 显式列头文件而不用 umbrella 目录：ExFAT 卷上 macOS 会生成 ._* 旁车文件，
+    // SwiftPM 生成的目录式 umbrella 会把 ._rime_api.h 这类二进制旁车当头文件编进去
+    header "rime_api.h"
+    header "rime_bridge.h"
+    export *
+}
